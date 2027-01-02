@@ -3,10 +3,13 @@
 import { z } from 'zod';
 import {
   applyAgentSnapshotLine,
+  collapseWhitespace,
   createSensitiveValueMasker,
+  MASKED_VALUE,
   maskSnapshotLineName,
   originPatternMatches,
   toBrowserOrigin,
+  truncatePreservingMask,
 } from './browser-agent-checks';
 import type { AgentSnapshotLine } from './browser-agent-checks';
 import { readFrameAgentProbes, readFrameSensitiveBoxes } from './browser-agent-probes';
@@ -430,8 +433,6 @@ const TEXT_ROLES: ReadonlySet<string> = new Set([
   'text',
 ]);
 
-const collapseWhitespace = (value: string): string => value.replaceAll(/\s+/gu, ' ').trim();
-
 const axText = (value: z.infer<typeof axValueSchema> | undefined): string =>
   value?.value === undefined ? '' : String(value.value);
 
@@ -494,7 +495,13 @@ interface WalkTree {
  * snapshot renderer (`e<backendNodeId>`), so a ref from a readable frame keeps
  * resolving after this scoped snapshot.
  */
-export const buildScopedSnapshot = (input: ScopedSnapshotInput): ScopedSnapshot => {
+export const buildScopedSnapshot = (input: ScopedSnapshotInput): ScopedSnapshot =>
+  buildScopedSnapshotInternal(input);
+
+const buildScopedSnapshotInternal = (
+  input: ScopedSnapshotInput,
+  fullNames?: Map<AgentSnapshotLine, string>
+): ScopedSnapshot => {
   const lines: AgentSnapshotLine[] = [];
   const refs: BrowserToolRefEntry[] = [];
   const renderedWithheldFrameIds = new Set<string>();
@@ -524,7 +531,8 @@ export const buildScopedSnapshot = (input: ScopedSnapshotInput): ScopedSnapshot 
       }
 
       const role = collapseWhitespace(axText(node.role));
-      const name = collapseWhitespace(axText(node.name)).slice(0, MAX_BROWSER_TOOL_NAME_LENGTH);
+      const fullName = collapseWhitespace(axText(node.name));
+      const name = fullName.slice(0, MAX_BROWSER_TOOL_NAME_LENGTH);
       const backendNodeId = node.backendDOMNodeId;
       const ownerFrameId = backendNodeId === undefined ? undefined : owners.get(backendNodeId);
       const withheldOrigin =
@@ -537,7 +545,13 @@ export const buildScopedSnapshot = (input: ScopedSnapshotInput): ScopedSnapshot 
       if (!ignored && withheldOrigin === undefined) {
         if (textRole) {
           if (name !== '' && (node.childIds ?? []).length === 0) {
-            lines.push({ depth: atDepth, name, role: '', textLeaf: true });
+            const line: AgentSnapshotLine = { depth: atDepth, name, role: '', textLeaf: true };
+
+            lines.push(line);
+
+            if (fullNames !== undefined && fullName.length > MAX_BROWSER_TOOL_NAME_LENGTH) {
+              fullNames.set(line, fullName);
+            }
           }
         } else if (role !== '' && (name !== '' || interactive)) {
           const emittedRef =
@@ -547,12 +561,18 @@ export const buildScopedSnapshot = (input: ScopedSnapshotInput): ScopedSnapshot 
             refs.push({ backendNodeId, ref: emittedRef });
           }
 
-          lines.push({
+          const line: AgentSnapshotLine = {
             depth: atDepth,
             name,
             role,
             ...(emittedRef === undefined ? {} : { ref: emittedRef }),
-          });
+          };
+
+          lines.push(line);
+
+          if (fullNames !== undefined && fullName.length > MAX_BROWSER_TOOL_NAME_LENGTH) {
+            fullNames.set(line, fullName);
+          }
         }
       }
 
@@ -1049,7 +1069,7 @@ const withholdUnanchoredSubtrees = (input: {
  * tab's main frame unless `rootFrameId` names a frame the caller targeted (a
  * granted iframe), whose document then becomes the snapshot.
  */
-export const captureAgentAriaSnapshot = async (
+export const captureAgentAriaSnapshot = (
   session: AgentFrameSession,
   scope: AgentReadScope,
   options: {
@@ -1059,6 +1079,20 @@ export const captureAgentAriaSnapshot = async (
     /** The call's shared frame inventory reader; falls back to reading the tab's frames once. */
     readonly readFrames?: (() => Promise<AgentFrameInventory>) | undefined;
   } = {}
+): Promise<AgentSnapshotCapture> => captureAgentAriaSnapshotForView(session, scope, options);
+
+// eslint-disable-next-line max-params -- the capture and the full-name map it fills stay explicit
+const captureAgentAriaSnapshotForView = async (
+  session: AgentFrameSession,
+  scope: AgentReadScope,
+  options: {
+    readonly depth?: number | undefined;
+    readonly maxLines?: number | undefined;
+    readonly rootFrameId?: string | undefined;
+    /** The call's shared frame inventory reader; falls back to reading the tab's frames once. */
+    readonly readFrames?: (() => Promise<AgentFrameInventory>) | undefined;
+  } = {},
+  fullNames?: Map<AgentSnapshotLine, string>
 ): Promise<AgentSnapshotCapture> => {
   const inventory =
     options.readFrames === undefined ? await readAgentFrames(session) : await options.readFrames();
@@ -1090,13 +1124,16 @@ export const captureAgentAriaSnapshot = async (
       };
     }
 
-    const unframed = buildScopedSnapshot({
-      maxLines: options.maxLines,
-      ownerFrameByBackendNodeId: new Map(),
-      readableTrees: new Map(),
-      topNodes,
-      withheld: new Map(),
-    });
+    const unframed = buildScopedSnapshotInternal(
+      {
+        maxLines: options.maxLines,
+        ownerFrameByBackendNodeId: new Map(),
+        readableTrees: new Map(),
+        topNodes,
+        withheld: new Map(),
+      },
+      fullNames
+    );
 
     return {
       childSessions: inventory.childSessions,
@@ -1271,16 +1308,19 @@ export const captureAgentAriaSnapshot = async (
       .filter(frame => frameSessionIdOf(parents, inventory.childSessions, frame.id) !== undefined)
       .map(frame => frame.id)
   );
-  const snapshot = buildScopedSnapshot({
-    childSessionFrameIds,
-    depth: options.depth,
-    maxLines: options.maxLines,
-    ownerFrameByBackendNodeId,
-    ownerFramesByFrameId,
-    readableTrees,
-    topNodes,
-    withheld: withheldByFrameId,
-  });
+  const snapshot = buildScopedSnapshotInternal(
+    {
+      childSessionFrameIds,
+      depth: options.depth,
+      maxLines: options.maxLines,
+      ownerFrameByBackendNodeId,
+      ownerFramesByFrameId,
+      readableTrees,
+      topNodes,
+      withheld: withheldByFrameId,
+    },
+    fullNames
+  );
   const lines = [...snapshot.lines];
   const refs = [...snapshot.refs];
   // An out-of-process iframe's owner node need not appear in the tab's own AX tree. Its line still has to name the origin, so the agent learns the frame exists and can target it for `read:<origin>`.
@@ -1947,12 +1987,18 @@ export const captureAgentSnapshotView = async (
 
     return inventoryPromise;
   };
-  const capture = await captureAgentAriaSnapshot(session, scope, {
-    depth: options.depth,
-    maxLines: options.maxLines,
-    ...(options.rootFrameId === undefined ? {} : { rootFrameId: options.rootFrameId }),
-    readFrames,
-  });
+  const fullNames = new Map<AgentSnapshotLine, string>();
+  const capture = await captureAgentAriaSnapshotForView(
+    session,
+    scope,
+    {
+      depth: options.depth,
+      maxLines: options.maxLines,
+      ...(options.rootFrameId === undefined ? {} : { rootFrameId: options.rootFrameId }),
+      readFrames,
+    },
+    fullNames
+  );
   const inventory = await readFrames();
   const parents = frameParentMap(inventory.frames);
   // The hidden-text filter only ever asks about the names these lines print, so the probe checks those and no other text.
@@ -1975,7 +2021,12 @@ export const captureAgentSnapshotView = async (
     }
 
     for (const value of probe.sensitiveValues) {
-      sensitiveValues.add(value);
+      const collapsed = collapseWhitespace(value);
+
+      if (collapsed !== '') {
+        sensitiveValues.add(value);
+        sensitiveValues.add(collapsed);
+      }
     }
   }
 
@@ -1986,7 +2037,12 @@ export const captureAgentSnapshotView = async (
     const kept = applyAgentSnapshotLine(line, { hiddenText, sensitiveValues });
 
     if (kept !== undefined) {
-      lines.push({ ...kept, name: maskSnapshotLineName(kept, mask) });
+      const fullName = fullNames.get(line);
+      const nameForMask =
+        fullName !== undefined && kept.name !== MASKED_VALUE ? fullName : kept.name;
+      const masked = maskSnapshotLineName({ ...kept, name: nameForMask }, mask);
+
+      lines.push({ ...kept, name: truncatePreservingMask(masked, MAX_BROWSER_TOOL_NAME_LENGTH) });
     }
   }
 

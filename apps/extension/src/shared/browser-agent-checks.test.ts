@@ -22,6 +22,7 @@ import {
   sensitiveReasonForField,
   toBrowserOrigin,
   toolGrantClass,
+  truncatePreservingMask,
 } from './browser-agent-checks';
 import { sensitiveTargetsOf } from './browser-agent-probes';
 import { BROWSER_TOOL_CONTRACT, SAFE_BROWSER_TOOL_NAMES } from './browser-tool-contract';
@@ -664,6 +665,25 @@ describe('hidden text and value masking', () => {
     ).toBe(`password=${MASKED_VALUE} longPassword=${MASKED_VALUE}`);
   });
 
+  it('normalizes whitespace in masked values and ignores whitespace-only ones', () => {
+    const mask = createSensitiveValueMasker(['  alpha\t\nbeta  ', '   ', '\t']);
+
+    expect(mask('alpha beta')).toBe(MASKED_VALUE);
+    expect(mask('alpha\tbeta')).toBe(MASKED_VALUE);
+    expect(mask('unchanged')).toBe('unchanged');
+    expect(maskSensitiveValues('unchanged text', ['   ', '\n\t'])).toBe('unchanged text');
+  });
+
+  it('deduplicates normalized values and sorts them longest-first', () => {
+    expect(
+      maskSensitiveValues('alpha beta gamma alpha beta', [
+        'alpha beta',
+        'alpha   beta',
+        'alpha beta gamma',
+      ])
+    ).toBe(`${MASKED_VALUE} ${MASKED_VALUE}`);
+  });
+
   it('ignores empty values and does not mutate the input array', () => {
     const values = ['111', '', '4111 1111 1111 1111'];
     const snapshot = [...values];
@@ -681,5 +701,33 @@ describe('hidden text and value masking', () => {
     );
     expect(maskSensitiveValues(`keep ${MASKED_VALUE}`, ['s', 'ed'])).toBe(`keep ${MASKED_VALUE}`);
     expect(maskSensitiveValues('aa a', ['aa', 'a'])).toBe(`${MASKED_VALUE} ${MASKED_VALUE}`);
+  });
+
+  it('masks a value prefix left at the end of a clipped name only when told it was clipped', () => {
+    const mask = createSensitiveValueMasker(['abcdef']);
+
+    expect(mask('label abc', { clipped: true })).toBe(`label ${MASKED_VALUE}`);
+    expect(mask('label abc')).toBe('label abc');
+    expect(mask(`label ${MASKED_VALUE}`, { clipped: true })).toBe(`label ${MASKED_VALUE}`);
+  });
+
+  it('masks a clipped longer value even when a shorter value matches inside it', () => {
+    const longValue = `1${'a'.repeat(5000)}`;
+    const mask = createSensitiveValueMasker(['1', longValue]);
+    const clippedName = `<p>${longValue.slice(0, 4093)}`;
+
+    expect(mask(clippedName, { clipped: true })).toBe(`<p>${MASKED_VALUE}`);
+    expect(truncatePreservingMask(mask(clippedName, { clipped: true }), 300)).toBe(
+      `<p>${MASKED_VALUE}`
+    );
+    expect(mask(`<p>${longValue.slice(0, 1)}`, { clipped: true })).toBe(`<p>${MASKED_VALUE}`);
+  });
+
+  it('masks a clipped suffix that overlaps a complete match', () => {
+    const repeated = createSensitiveValueMasker(['1111']);
+    const overlapping = createSensitiveValueMasker(['ababab']);
+
+    expect(repeated('x111111', { clipped: true })).toBe(`x${MASKED_VALUE}`);
+    expect(overlapping('xababababab', { clipped: true })).toBe(`x${MASKED_VALUE}`);
   });
 });
