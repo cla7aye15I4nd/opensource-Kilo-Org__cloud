@@ -167,6 +167,63 @@ function parseSnapshot(payload: string): PreparationSnapshot | null {
   return parseSnapshotEntry(payload)?.snapshot ?? null;
 }
 
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (let index = 0; index < text.length; index++) {
+    const code = text.charCodeAt(index);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (
+      isHighSurrogate(code) &&
+      index + 1 < text.length &&
+      isLowSurrogate(text.charCodeAt(index + 1))
+    ) {
+      bytes += 4;
+      index++;
+    } else {
+      // Lone surrogates are encoded as U+FFFD (3 bytes), like TextEncoder.
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function utf8PrefixCut(text: string, targetBytes: number): { index: number; bytes: number } {
+  let index = 0;
+  let bytes = 0;
+  while (index < text.length && bytes < targetBytes) {
+    const code = text.charCodeAt(index);
+    if (code < 0x80) {
+      bytes += 1;
+      index += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+      index += 1;
+    } else if (
+      isHighSurrogate(code) &&
+      index + 1 < text.length &&
+      isLowSurrogate(text.charCodeAt(index + 1))
+    ) {
+      bytes += 4;
+      index += 2;
+    } else {
+      bytes += 3;
+      index += 1;
+    }
+  }
+  return { index, bytes };
+}
+
 function utf8Tail(text: string, maxBytes: number): { text: string; truncated: boolean } {
   // A UTF-16 code unit encodes to at most 3 UTF-8 bytes, so this string is
   // guaranteed to fit without encoding it.
@@ -343,16 +400,96 @@ function writeSnapshot(
   writeSnapshots(eventQueries, [snapshotUpsert(event, entityId, attempt, snapshot)]);
 }
 
+type PendingOutputPiece = {
+  text: string;
+  bytes: number;
+};
+
 type BufferedOutputEntry = {
   attemptId: string;
   stepId: string;
   timestamp: number;
   lastRevision: number;
   lastUsedAt: number;
-  pendingTail: string;
+  pendingPieces: PendingOutputPiece[];
+  pendingHead: number;
+  pendingBytes: number;
   pendingTruncated: boolean;
   dirty: boolean;
 };
+
+function appendPendingOutput(entry: BufferedOutputEntry, chunk: string): void {
+  if (chunk.length === 0) return;
+  let text = chunk;
+  const pieces = entry.pendingPieces;
+  const lastIndex = pieces.length - 1;
+  if (lastIndex >= entry.pendingHead) {
+    const last = pieces[lastIndex];
+    const lastCode = last.text.charCodeAt(last.text.length - 1);
+    const firstCode = text.charCodeAt(0);
+    if (isHighSurrogate(lastCode) && isLowSurrogate(firstCode)) {
+      // Keep surrogate pairs split across chunks together so trimming cannot
+      // break them and byte accounting counts the pair as four bytes.
+      last.text = last.text.slice(0, -1);
+      last.bytes -= 3;
+      entry.pendingBytes -= 3;
+      if (last.text.length === 0) pieces.pop();
+      text = String.fromCharCode(lastCode) + text;
+    }
+  }
+  const bytes = utf8ByteLength(text);
+  pieces.push({ text, bytes });
+  entry.pendingBytes += bytes;
+}
+
+function trimPendingOutput(entry: BufferedOutputEntry, maxBytes: number): void {
+  if (entry.pendingBytes <= maxBytes) return;
+  entry.pendingTruncated = true;
+  let excess = entry.pendingBytes - maxBytes;
+  const pieces = entry.pendingPieces;
+  let head = entry.pendingHead;
+  let removed = 0;
+  while (head < pieces.length && excess > 0) {
+    const piece = pieces[head];
+    if (piece.bytes <= excess) {
+      excess -= piece.bytes;
+      removed += piece.bytes;
+      head++;
+      continue;
+    }
+    const cut = utf8PrefixCut(piece.text, excess);
+    piece.text = piece.text.slice(cut.index);
+    piece.bytes -= cut.bytes;
+    removed += cut.bytes;
+    if (piece.bytes === 0) head++;
+    excess = 0;
+  }
+  entry.pendingBytes -= removed;
+  if (head >= pieces.length) {
+    pieces.length = 0;
+    head = 0;
+  } else if (head > 0 && (head >= 1024 || head * 2 >= pieces.length)) {
+    pieces.splice(0, head);
+    head = 0;
+  }
+  entry.pendingHead = head;
+}
+
+function pendingOutputTail(entry: BufferedOutputEntry): string {
+  const pieces = entry.pendingPieces;
+  let text = '';
+  for (let index = entry.pendingHead; index < pieces.length; index++) {
+    text += pieces[index].text;
+  }
+  return text;
+}
+
+function clearPendingOutput(entry: BufferedOutputEntry): void {
+  entry.pendingPieces.length = 0;
+  entry.pendingHead = 0;
+  entry.pendingBytes = 0;
+  entry.pendingTruncated = false;
+}
 
 export type PreparationOutputBuffer = {
   /**
@@ -514,7 +651,7 @@ export function createPreparationOutputBuffer(options: {
       if (entry.lastRevision > baseRevision) {
         const prior = priorStepOutput(step, existingOutput);
         const tail = utf8Tail(
-          `${prior.outputTail}${entry.pendingTail}`,
+          `${prior.outputTail}${pendingOutputTail(entry)}`,
           PREPARATION_OUTPUT_TAIL_MAX_BYTES
         );
         const output: PreparationOutputSnapshot = {
@@ -555,8 +692,7 @@ export function createPreparationOutputBuffer(options: {
         .withFields({ sessionId, attemptId: entry.attemptId, error: String(error) })
         .warn('Failed to persist coalesced preparation output');
     } finally {
-      entry.pendingTail = '';
-      entry.pendingTruncated = false;
+      clearPendingOutput(entry);
       entry.dirty = false;
     }
   }
@@ -625,7 +761,9 @@ export function createPreparationOutputBuffer(options: {
         timestamp,
         lastRevision: baseRevision,
         lastUsedAt: nowMs,
-        pendingTail: '',
+        pendingPieces: [],
+        pendingHead: 0,
+        pendingBytes: 0,
         pendingTruncated: false,
         dirty: false,
       };
@@ -644,9 +782,8 @@ export function createPreparationOutputBuffer(options: {
     entry.lastRevision = revision;
     entry.lastUsedAt = nowMs;
     entry.timestamp = timestamp;
-    const tail = utf8Tail(entry.pendingTail + input.output, maxBufferedBytes);
-    entry.pendingTail = tail.text;
-    entry.pendingTruncated = entry.pendingTruncated || tail.truncated;
+    appendPendingOutput(entry, input.output);
+    trimPendingOutput(entry, maxBufferedBytes);
     entry.dirty = true;
     entries.set(key, entry);
     armTimer();

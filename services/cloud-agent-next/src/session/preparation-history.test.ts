@@ -1,7 +1,7 @@
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { drizzle } from 'drizzle-orm/durable-sqlite';
 import { migrate } from 'drizzle-orm/durable-sqlite/migrator';
-import { describe, expect, it, onTestFinished } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
   PREPARATION_OUTPUT_TAIL_MAX_BYTES,
   PREPARATION_SNAPSHOT_TIMESTAMP_MAX,
@@ -1185,6 +1185,94 @@ describe('preparation output buffering', () => {
     const stepSnapshot = snapshots.find(row => row.payload.includes('step_snapshot'));
     expect(stepSnapshot?.payload).toContain('listening');
     expect(stepSnapshot?.payload).not.toContain('step_output_snapshot');
+  });
+
+  it('matches concatenated UTF-8 tail trimming when chunks split surrogate pairs', () => {
+    const eventQueries = createMemoryEventQueries();
+    const { attemptId } = seedRunningAttempt(eventQueries);
+    const chunks = [
+      ...Array.from({ length: 300 }, (_, index) => (index % 2 === 0 ? 'ab' : 'é')),
+      'x\uD83D',
+      '\uDE00y',
+      'é'.repeat(1200),
+      '😀'.repeat(800),
+      '\uD83D',
+      `\uDE00${'z'.repeat(400)}`,
+    ];
+    const output = chunks.join('');
+    const maxBufferedBytes = 4097;
+    const buffer = createPreparationOutputBuffer({
+      eventQueries,
+      sessionId: 'sess-1',
+      broadcast: () => {},
+      flushDelayMs: 0,
+      maxBufferedBytes,
+    });
+    chunks.forEach((outputChunk, index) =>
+      buffer.recordOutput({
+        attemptId,
+        triggerMessageId: 'msg-1',
+        step: 'kilo_server',
+        message: 'Starting Kilo output',
+        stepId: 'phase:kilo_server',
+        output: outputChunk,
+        timestamp: 6000 + index,
+      })
+    );
+
+    buffer.flush();
+
+    const step = readStep(eventQueries, attemptId, 'phase:kilo_server');
+    const bytes = Buffer.from(output, 'utf8');
+    let start = bytes.length - maxBufferedBytes;
+    while (start < bytes.length && (bytes[start] & 0b1100_0000) === 0b1000_0000) start++;
+    expect(step.outputTruncated).toBe(true);
+    expect(step.outputTail).toBe(bytes.subarray(start).toString('utf8'));
+    expect(step.outputTail).not.toContain('\ufffd');
+  });
+
+  it('bounds UTF-8 encoding work per streamed chunk after the buffer is full', () => {
+    const eventQueries = createMemoryEventQueries();
+    const { attemptId } = seedRunningAttempt(eventQueries);
+    let encodedBytes = 0;
+    const originalEncode = TextEncoder.prototype.encode;
+    const encodeSpy = vi.spyOn(TextEncoder.prototype, 'encode').mockImplementation(function (
+      this: TextEncoder,
+      input?: string
+    ) {
+      const result = originalEncode.call(this, input);
+      encodedBytes += result.length;
+      return result;
+    });
+    onTestFinished(() => encodeSpy.mockRestore());
+    const buffer = createPreparationOutputBuffer({
+      eventQueries,
+      sessionId: 'sess-1',
+      broadcast: () => {},
+      flushDelayMs: 0,
+    });
+    const chunk = 'x'.repeat(512);
+    const totalChunks = 256;
+    for (let index = 0; index < totalChunks; index++) {
+      buffer.recordOutput({
+        attemptId,
+        triggerMessageId: 'msg-1',
+        step: 'kilo_server',
+        message: 'Starting Kilo output',
+        stepId: 'phase:kilo_server',
+        output: chunk,
+        timestamp: 6000 + index,
+      });
+    }
+
+    buffer.flush();
+
+    const step = readStep(eventQueries, attemptId, 'phase:kilo_server');
+    expect(step.outputTail).toBe('x'.repeat(PREPARATION_OUTPUT_TAIL_MAX_BYTES));
+    expect(step.outputTruncated).toBe(true);
+    // Encoding work scales with the streamed bytes and one materialized tail,
+    // not with chunks multiplied by the retained buffer size.
+    expect(encodedBytes).toBeLessThanOrEqual(chunk.length * totalChunks);
   });
 
   it('matches sequential utf8Tail output and preserves truncation across compaction', () => {
