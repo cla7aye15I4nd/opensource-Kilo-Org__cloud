@@ -33,6 +33,7 @@ import { isSandboxV1Workspace, readWorkspaceSpec, requireLiveWorkspace } from '.
 import { shouldReplaceAlarm } from '@kilocode/worker-utils';
 
 const WORKSPACE_ARTIFACT_REVISION_KEY = 'workspace_artifacts_revision';
+const WORKSPACE_ARTIFACT_TOTALS_KEY = 'workspace_artifacts_totals';
 const WORKSPACE_ARTIFACT_RESERVATION_PREFIX = 'workspace_artifact_reservation:';
 /** The object-key prefix of a spilled exec replay receipt; the v1 idempotency layer owns it. */
 const V1_REPLAY_ARTIFACT_PREFIX = 'v1-idempotency/';
@@ -48,6 +49,13 @@ const workspaceArtifactReservationSchema = z
   .strict();
 
 type WorkspaceArtifactReservation = z.infer<typeof workspaceArtifactReservationSchema>;
+const workspaceArtifactTotalsSchema = z
+  .object({
+    revision: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+    count: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+    bytes: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  })
+  .strict();
 
 function workspaceArtifactReservationKey(objectKey: string): string {
   return `${WORKSPACE_ARTIFACT_RESERVATION_PREFIX}${objectKey}`;
@@ -171,7 +179,7 @@ export function createWorkspaceArtifactIndex(input: {
 
   type ArtifactTotals = { count: number; bytes: number };
 
-  function totals(tx: WorkspaceArtifactTransaction): ArtifactTotals {
+  function computedCommittedTotals(tx: WorkspaceArtifactTransaction): ArtifactTotals {
     const row = tx
       .select({
         count: count(),
@@ -180,6 +188,31 @@ export function createWorkspaceArtifactIndex(input: {
       .from(workspaceArtifacts)
       .get();
     return { count: row?.count ?? 0, bytes: row?.bytes ?? 0 };
+  }
+
+  function writeCommittedTotals(revision: number, totals: ArtifactTotals): void {
+    input.storage.kv.put(WORKSPACE_ARTIFACT_TOTALS_KEY, {
+      revision,
+      count: totals.count,
+      bytes: totals.bytes,
+    });
+  }
+
+  /**
+   * The durable committed-artifact totals, tagged with the revision they reflect. A missing,
+   * invalid, or stale record is rebuilt from the table once and then maintained by mutations.
+   */
+  function totals(tx: WorkspaceArtifactTransaction): ArtifactTotals {
+    const currentRevision = revision();
+    const parsed = workspaceArtifactTotalsSchema.safeParse(
+      input.storage.kv.get(WORKSPACE_ARTIFACT_TOTALS_KEY)
+    );
+    if (parsed.success && parsed.data.revision === currentRevision) {
+      return { count: parsed.data.count, bytes: parsed.data.bytes };
+    }
+    const rebuilt = computedCommittedTotals(tx);
+    writeCommittedTotals(currentRevision, rebuilt);
+    return rebuilt;
   }
 
   function withinQuota(
@@ -258,7 +291,8 @@ export function createWorkspaceArtifactIndex(input: {
       const at = now();
       for (const row of rows) writeOrphan(tx, row.objectKey, at, row.sizeBytes);
       tx.delete(workspaceArtifacts).run();
-      bumpRevision();
+      const nextRevision = bumpRevision();
+      writeCommittedTotals(nextRevision, { count: 0, bytes: 0 });
       return rows.length;
     });
   }
@@ -427,7 +461,12 @@ export function createWorkspaceArtifactIndex(input: {
             },
           })
           .run();
-        return { status: 'committed', revision: bumpRevision() };
+        const nextRevision = bumpRevision();
+        writeCommittedTotals(nextRevision, {
+          count: current.count + (existing === undefined ? 1 : 0),
+          bytes: current.bytes - (existing?.size_bytes ?? 0) + sizeBytes,
+        });
+        return { status: 'committed', revision: nextRevision };
       });
       if (result.status === 'committed') input.onChanged?.(result.revision);
       return result;
@@ -452,11 +491,17 @@ export function createWorkspaceArtifactIndex(input: {
         if (existing.content_hash !== parsed.data.expectedHash) {
           return { status: 'hash_mismatch', revision: revision() };
         }
+        const current = totals(tx);
         writeOrphan(tx, existing.object_key, at, existing.size_bytes);
         tx.delete(workspaceArtifacts)
           .where(eq(workspaceArtifacts.relative_path, parsed.data.relativePath))
           .run();
-        return { status: 'deleted', revision: bumpRevision() };
+        const nextRevision = bumpRevision();
+        writeCommittedTotals(nextRevision, {
+          count: current.count - 1,
+          bytes: current.bytes - existing.size_bytes,
+        });
+        return { status: 'deleted', revision: nextRevision };
       });
       if (result.status === 'deleted') input.onChanged?.(result.revision);
       return result;
@@ -607,10 +652,14 @@ function workspaceArtifactFence(
 /** When the orphan sweep is due; null without a bucket or with nothing queued. */
 export function nextWorkspaceArtifactOrphanSweepAt(
   platform: Platform,
-  owners: Pick<ArtifactOwners, 'artifacts'>
+  owners: Pick<ArtifactOwners, 'artifacts'>,
+  prefetchedEarliestOrphanAt?: number | null
 ): number | null {
   if (platform.env().WORKSPACE_ARTIFACTS_BUCKET === undefined) return null;
-  const earliest = owners.artifacts.earliestOrphanAt();
+  const earliest =
+    prefetchedEarliestOrphanAt === undefined
+      ? owners.artifacts.earliestOrphanAt()
+      : prefetchedEarliestOrphanAt;
   if (earliest === null) return null;
   return Math.max(
     Date.now() + WORKSPACE_ARTIFACT_ORPHAN_SWEEP_DELAY_MS,
@@ -623,12 +672,15 @@ async function scheduleWorkspaceArtifactOrphanSweep(
   storage: DurableObjectStorage,
   owners: Pick<ArtifactOwners, 'artifacts'>
 ): Promise<void> {
-  const sweepAt = nextWorkspaceArtifactOrphanSweepAt(platform, owners);
+  if (platform.env().WORKSPACE_ARTIFACTS_BUCKET === undefined) return;
+  const earliest = owners.artifacts.earliestOrphanAt();
+  const sweepAt = nextWorkspaceArtifactOrphanSweepAt(platform, owners, earliest);
   if (sweepAt === null) return;
   // An upload must not push an earlier pending sweep alarm later.
   const existing = await storage.getAlarm();
   if (!shouldReplaceAlarm(existing, sweepAt)) return;
-  await platform.reschedule();
+  // Reuse this snapshot in the alarm candidate pass instead of reading the earliest orphan twice.
+  await platform.reschedule(undefined, { workspaceArtifactEarliestOrphanAt: earliest });
 }
 
 export function reserveArtifactUpload(
@@ -781,9 +833,11 @@ export async function sweepWorkspaceArtifactOrphans(
   try {
     await bucket.delete(keys);
   } catch {
-    await scheduleWorkspaceArtifactOrphanSweep(platform, storage, owners);
+    await platform.enqueue(() => scheduleWorkspaceArtifactOrphanSweep(platform, storage, owners));
     return;
   }
-  await platform.enqueue(async () => owners.artifacts.removeOrphans(keys));
-  await scheduleWorkspaceArtifactOrphanSweep(platform, storage, owners);
+  await platform.enqueue(async () => {
+    owners.artifacts.removeOrphans(keys);
+    await scheduleWorkspaceArtifactOrphanSweep(platform, storage, owners);
+  });
 }

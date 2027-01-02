@@ -202,6 +202,61 @@ describe('workspace artifact index', () => {
     ).toEqual({ status: 'absent', revision: 2 });
   });
 
+  it('persists committed totals across uploads and rebuilds them after a revision mismatch', async () => {
+    const sandboxId = `artifacts_${crypto.randomUUID()}`;
+    const stub = newSandbox(sandboxId);
+    const who = identity(sandboxId);
+    await setAllocation(stub, {
+      state: 'connected',
+      allocationId: 'allocation-1',
+      wrapperId: 'wrapper-1',
+    });
+
+    const sizes = [4, 5, 6];
+    for (let position = 0; position < sizes.length; position += 1) {
+      const relativePath = `sequential/${position}.txt`;
+      const reserved = await stub.reserveWorkspaceArtifactUpload(who, {
+        relativePath,
+        sizeBytes: sizes[position] ?? 0,
+      });
+      if (reserved.status !== 'ok') throw new Error(`reserve ${position} failed`);
+      expect(
+        await stub.commitWorkspaceArtifact(who, {
+          relativePath,
+          objectKey: reserved.objectKey,
+          contentHash: `${position}`.padStart(64, '0'),
+          sizeBytes: sizes[position] ?? 0,
+          contentType: 'text/plain',
+        })
+      ).toEqual({ status: 'committed', revision: position + 1 });
+    }
+    const storedTotals = () =>
+      runInDurableObject(stub, (_instance, state) =>
+        state.storage.kv.get('workspace_artifacts_totals')
+      );
+    expect(await storedTotals()).toEqual({ revision: 3, count: 3, bytes: 15 });
+
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.kv.delete('workspace_artifacts_totals');
+      state.storage.kv.put('workspace_artifacts_revision', 4);
+    });
+    const reserved = await stub.reserveWorkspaceArtifactUpload(who, {
+      relativePath: 'rebuilt.txt',
+      sizeBytes: 7,
+    });
+    if (reserved.status !== 'ok') throw new Error('rebuilt reserve failed');
+    expect(
+      await stub.commitWorkspaceArtifact(who, {
+        relativePath: 'rebuilt.txt',
+        objectKey: reserved.objectKey,
+        contentHash: HASH_A,
+        sizeBytes: 7,
+        contentType: 'text/plain',
+      })
+    ).toEqual({ status: 'committed', revision: 5 });
+    expect(await storedTotals()).toEqual({ revision: 5, count: 4, bytes: 22 });
+  });
+
   it('short-circuits an unchanged upload with a matching content hash and size', async () => {
     const sandboxId = `artifacts_${crypto.randomUUID()}`;
     const stub = newSandbox(sandboxId);

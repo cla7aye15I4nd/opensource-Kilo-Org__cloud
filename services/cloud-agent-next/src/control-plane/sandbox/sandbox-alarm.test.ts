@@ -8,6 +8,7 @@ import {
 import { armSandboxAlarm, runSandboxAlarm, type SandboxAlarmBackoff } from './sandbox-alarm.js';
 import { routes as routesTable, workspaceDiskAllocation } from './sqlite-schema.js';
 import { CONTROL_PLANE_TIMERS } from '../../shared/control-plane-timers.js';
+import { WORKSPACE_ARTIFACT_RESERVATION_TTL_MS } from '../../shared/workspace-artifacts.js';
 import { SANDBOX_ALARM_OBLIGATIONS } from '../alarm-failure-backoff.js';
 
 function deferred<T>() {
@@ -220,7 +221,7 @@ function alarmHarness(
       readyRetryAt: () => null,
       refreshReadyRuntime: vi.fn(),
     },
-    artifacts: { earliestOrphanAt: () => null },
+    artifacts: { earliestOrphanAt: vi.fn((): number | null => null) },
     workspaceScm: {
       renewalAt: () => null,
       renewDue: vi.fn(async () => {}),
@@ -439,6 +440,35 @@ describe('sandbox alarm external obligations', () => {
     await Promise.all(h.pending);
     expect(allocationDeadline).toHaveBeenCalledTimes(1);
     expect(h.storage.setAlarm).toHaveBeenCalledWith(deadlineAt);
+  });
+
+  it('reuses a prefetched earliest artifact orphan without reading it again', async () => {
+    const h = alarmHarness();
+    const now = Date.now();
+    const dateNow = vi.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      h.platform.env = () => ({ WORKSPACE_ARTIFACTS_BUCKET: {} }) as never;
+      const earliestOrphanAt = vi.fn(() => now);
+      h.owners.artifacts.earliestOrphanAt = earliestOrphanAt;
+      const prefetchedEarliest = now + 100_000;
+
+      await armSandboxAlarm(
+        h.platform as never,
+        h.storage as never,
+        h.db,
+        h.owners as never,
+        new Map(),
+        h.state,
+        { workspaceArtifactEarliestOrphanAt: prefetchedEarliest }
+      );
+
+      expect(earliestOrphanAt).not.toHaveBeenCalled();
+      expect(h.storage.setAlarm).toHaveBeenCalledWith(
+        prefetchedEarliest + WORKSPACE_ARTIFACT_RESERVATION_TTL_MS
+      );
+    } finally {
+      dateNow.mockRestore();
+    }
   });
 
   it('discards a prefetched provider deadline after the allocation identity changes', async () => {

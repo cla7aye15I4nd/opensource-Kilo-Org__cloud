@@ -1,6 +1,11 @@
 import type { Env } from '../../types.js';
 import type { AllocationEvent, AllocationState, SandboxTimers } from './allocation.js';
 
+/** Stored-state reads a caller already made for the alarm candidate pass. */
+export type PrefetchedAlarmLookups = {
+  workspaceArtifactEarliestOrphanAt?: number | null;
+};
+
 /**
  * A hook that runs inside the transaction that writes the allocation row. It must be synchronous:
  * it may only perform synchronous storage mutations. An event that leaves the allocation unchanged
@@ -34,7 +39,7 @@ export type Platform = {
    * allocation first, or from `state` when the caller already holds the stored one. Does not
    * enqueue, so a queued task may call it.
    */
-  reschedule(state?: AllocationState): Promise<void>;
+  reschedule(state?: AllocationState, prefetched?: PrefetchedAlarmLookups): Promise<void>;
   /**
    * "I am about to store a deadline at `at`." Makes the alarm fire no later than `at` before that
    * write, so the deadline is kept even when the caller fails or the object is evicted before its

@@ -10,7 +10,9 @@ import migrations from './drizzle/migrations.js';
 import type { Platform } from './platform.js';
 import { createSqliteStorage } from './sqlite-test-storage.js';
 import {
+  commitArtifact,
   createWorkspaceArtifactIndex,
+  reserveArtifactUpload,
   sweepWorkspaceArtifactOrphans,
 } from './workspace-artifacts.js';
 
@@ -18,7 +20,7 @@ const SANDBOX_ID = 'sandbox-1';
 const HASH_A = 'a'.repeat(64);
 const HASH_B = 'b'.repeat(64);
 
-async function sqliteFixture() {
+async function sqliteFixture(options: { rollbackKv?: boolean } = {}) {
   const sqlite = new DatabaseSync(':memory:');
   onTestFinished(() => sqlite.close());
   const kv = new Map<string, unknown>();
@@ -26,6 +28,7 @@ async function sqliteFixture() {
   const statements: Array<{ sql: string; params: SQLInputValue[] }> = [];
   const storage = createSqliteStorage(sqlite, {
     kvStore: kv,
+    rollbackKv: options.rollbackKv,
     onExec: (sql, params) => statements.push({ sql, params }),
     onTransaction: () => {
       counters.transactions += 1;
@@ -109,6 +112,189 @@ describe('workspace artifact index reserve short-circuit', () => {
       contentHash: HASH_B,
     });
     expect(reserved.status).toBe('ok');
+  });
+});
+
+function committedAggregateQueries(statements: Array<{ sql: string; params: SQLInputValue[] }>) {
+  return statements.filter(
+    statement =>
+      /^\s*select\b/i.test(statement.sql) &&
+      /from\s+[`"]?workspace_artifacts[`"]?(?:\s|$)/i.test(statement.sql) &&
+      /\b(?:count|sum)\s*\(/i.test(statement.sql)
+  );
+}
+
+const TOTALS_KEY = 'workspace_artifacts_totals';
+
+describe('workspace artifact committed totals', () => {
+  it('keeps sequential uploads within one committed aggregate query', async () => {
+    const { index, kv, statements } = await sqliteFixture();
+    statements.length = 0;
+
+    for (let position = 0; position < 12; position += 1) {
+      const relativePath = `uploads/${position}.txt`;
+      const contentHash = position.toString(16).padStart(64, '0');
+      const reserved = index.reserve({ relativePath, sizeBytes: 10, contentHash });
+      expect(reserved.status).toBe('ok');
+      if (reserved.status !== 'ok') throw new Error('reserve failed');
+      expect(
+        index.commit({
+          relativePath,
+          objectKey: reserved.objectKey,
+          contentHash,
+          sizeBytes: 10,
+          contentType: 'text/plain',
+        })
+      ).toEqual({ status: 'committed', revision: position + 1 });
+    }
+
+    expect(committedAggregateQueries(statements)).toHaveLength(1);
+    expect(kv.get(TOTALS_KEY)).toEqual({ revision: 12, count: 12, bytes: 120 });
+  });
+
+  it('rebuilds missing, invalid, and revision-mismatched totals before applying quota', async () => {
+    const { index, kv, sqlite, statements } = await sqliteFixture();
+    const insert = sqlite.prepare(
+      `INSERT INTO workspace_artifacts (
+        relative_path, object_key, content_hash, size_bytes, content_type, updated_at
+      ) VALUES (?, ?, ?, ?, 'text/plain', 1)`
+    );
+    for (let position = 0; position < 3; position += 1) {
+      insert.run(`seed/${position}.bin`, `${SANDBOX_ID}/seed-${position}`, HASH_A, 10);
+    }
+    kv.set('workspace_artifacts_revision', 2);
+    statements.length = 0;
+
+    expect(index.reserve({ relativePath: 'missing.bin', sizeBytes: 5 }).status).toBe('ok');
+    expect(kv.get(TOTALS_KEY)).toEqual({ revision: 2, count: 3, bytes: 30 });
+
+    kv.set(TOTALS_KEY, { revision: 2, count: -1, bytes: 30 });
+    expect(index.reserve({ relativePath: 'invalid.bin', sizeBytes: 5 }).status).toBe('ok');
+    expect(kv.get(TOTALS_KEY)).toEqual({ revision: 2, count: 3, bytes: 30 });
+
+    kv.set('workspace_artifacts_revision', 3);
+    kv.set(TOTALS_KEY, { revision: 2, count: 0, bytes: 0 });
+    expect(index.reserve({ relativePath: 'mismatch.bin', sizeBytes: 5 }).status).toBe('ok');
+    expect(kv.get(TOTALS_KEY)).toEqual({ revision: 3, count: 3, bytes: 30 });
+    expect(committedAggregateQueries(statements)).toHaveLength(3);
+  });
+
+  it('rebuilds stale totals before rejecting over-quota uploads', async () => {
+    const { index, kv, sqlite } = await sqliteFixture();
+    const insert = sqlite.prepare(
+      `INSERT INTO workspace_artifacts (
+        relative_path, object_key, content_hash, size_bytes, content_type, updated_at
+      ) VALUES (?, ?, ?, ?, 'text/plain', 1)`
+    );
+    for (let position = 0; position < 10; position += 1) {
+      insert.run(
+        `bulk/${position}.bin`,
+        `${SANDBOX_ID}/seed-${position}`,
+        HASH_A,
+        WORKSPACE_ARTIFACT_MAX_FILE_BYTES
+      );
+    }
+    kv.set('workspace_artifacts_revision', 2);
+    kv.set(TOTALS_KEY, { revision: 1, count: 0, bytes: 0 });
+
+    expect(index.reserve({ relativePath: 'overflow.bin', sizeBytes: 1 })).toEqual({
+      status: 'quota_exceeded',
+    });
+    expect(kv.get(TOTALS_KEY)).toEqual({
+      revision: 2,
+      count: 10,
+      bytes: 10 * WORKSPACE_ARTIFACT_MAX_FILE_BYTES,
+    });
+  });
+
+  it('updates totals on commit, replacement, deletion, and clear', async () => {
+    const { index, kv } = await sqliteFixture();
+    const first = index.reserve({
+      relativePath: 'dir/report.txt',
+      sizeBytes: 10,
+      contentHash: HASH_A,
+    });
+    if (first.status !== 'ok') throw new Error('reserve failed');
+    expect(
+      index.commit({
+        relativePath: 'dir/report.txt',
+        objectKey: first.objectKey,
+        contentHash: HASH_A,
+        sizeBytes: 10,
+        contentType: 'text/plain',
+      })
+    ).toEqual({ status: 'committed', revision: 1 });
+    expect(kv.get(TOTALS_KEY)).toEqual({ revision: 1, count: 1, bytes: 10 });
+
+    const replacement = index.reserve({
+      relativePath: 'dir/report.txt',
+      sizeBytes: 4,
+      contentHash: HASH_B,
+    });
+    if (replacement.status !== 'ok') throw new Error('replacement reserve failed');
+    expect(
+      index.commit({
+        relativePath: 'dir/report.txt',
+        objectKey: replacement.objectKey,
+        contentHash: HASH_B,
+        sizeBytes: 4,
+        contentType: 'text/plain',
+      })
+    ).toEqual({ status: 'committed', revision: 2 });
+    expect(kv.get(TOTALS_KEY)).toEqual({ revision: 2, count: 1, bytes: 4 });
+
+    expect(index.deleteForUser({ relativePath: 'dir/report.txt', expectedHash: HASH_B })).toEqual({
+      status: 'deleted',
+      revision: 3,
+    });
+    expect(kv.get(TOTALS_KEY)).toEqual({ revision: 3, count: 0, bytes: 0 });
+
+    const second = index.reserve({
+      relativePath: 'dir/other.txt',
+      sizeBytes: 7,
+      contentHash: HASH_A,
+    });
+    if (second.status !== 'ok') throw new Error('second reserve failed');
+    expect(
+      index.commit({
+        relativePath: 'dir/other.txt',
+        objectKey: second.objectKey,
+        contentHash: HASH_A,
+        sizeBytes: 7,
+        contentType: 'text/plain',
+      })
+    ).toEqual({ status: 'committed', revision: 4 });
+    expect(index.clear()).toBe(1);
+    expect(kv.get(TOTALS_KEY)).toEqual({ revision: 5, count: 0, bytes: 0 });
+  });
+
+  it('rolls totals back with the artifact transaction', async () => {
+    const { index, kv, sqlite } = await sqliteFixture({ rollbackKv: true });
+    const reserved = index.reserve({
+      relativePath: 'rollback.txt',
+      sizeBytes: 9,
+      contentHash: HASH_A,
+    });
+    if (reserved.status !== 'ok') throw new Error('reserve failed');
+    const beforeTotals = kv.get(TOTALS_KEY);
+    sqlite.exec(
+      "CREATE TRIGGER fail_artifact_insert BEFORE INSERT ON workspace_artifacts BEGIN SELECT RAISE(ABORT, 'failure'); END;"
+    );
+
+    expect(() =>
+      index.commit({
+        relativePath: 'rollback.txt',
+        objectKey: reserved.objectKey,
+        contentHash: HASH_A,
+        sizeBytes: 9,
+        contentType: 'text/plain',
+      })
+    ).toThrow();
+    expect(kv.get(TOTALS_KEY)).toEqual(beforeTotals);
+    expect(kv.has(`workspace_artifact_reservation:${reserved.objectKey}`)).toBe(true);
+    expect(sqlite.prepare('SELECT object_key FROM workspace_artifact_orphans').all()).toEqual([
+      { object_key: reserved.objectKey },
+    ]);
   });
 });
 
@@ -626,12 +812,25 @@ describe('workspace artifact orphan sweep', () => {
       },
     };
     let reschedules = 0;
+    let queueDepth = 0;
+    const rescheduleLookups: Array<number | null | undefined> = [];
     const platform = {
       sandboxId: SANDBOX_ID,
       env: () => ({ WORKSPACE_ARTIFACTS_BUCKET: bucket }),
-      enqueue: <T>(task: () => Promise<T>) => task(),
-      reschedule: async () => {
+      enqueue: async <T>(task: () => Promise<T>) => {
+        queueDepth += 1;
+        try {
+          return await task();
+        } finally {
+          queueDepth -= 1;
+        }
+      },
+      reschedule: async (_state?: unknown, prefetched?: Record<string, unknown>) => {
+        expect(queueDepth).toBe(1);
         reschedules += 1;
+        rescheduleLookups.push(
+          prefetched?.workspaceArtifactEarliestOrphanAt as number | null | undefined
+        );
       },
     } as unknown as Platform;
     const storage = { getAlarm: async () => null } as unknown as DurableObjectStorage;
@@ -639,6 +838,7 @@ describe('workspace artifact orphan sweep', () => {
 
     await sweepWorkspaceArtifactOrphans(platform, storage, { artifacts: index });
     expect(reschedules).toBe(1);
+    expect(rescheduleLookups).toEqual([queuedAt]);
     expect(deletedBatches).toEqual([]);
     expect(counters.kvDeletes).toBe(1);
     expect(
@@ -649,11 +849,121 @@ describe('workspace artifact orphan sweep', () => {
     failDelete = false;
     await sweepWorkspaceArtifactOrphans(platform, storage, { artifacts: index });
     expect(reschedules).toBe(2);
+    expect(rescheduleLookups).toEqual([queuedAt, queuedAt + 2]);
     expect(deletedBatches).toEqual([[expired, missing]]);
     expect(counters.kvDeletes).toBe(1);
     expect(sqlite.prepare('SELECT object_key FROM workspace_artifact_orphans').all()).toEqual([
       { object_key: live },
     ]);
     expect(reservationKeys(kv)).toEqual([live]);
+  });
+});
+
+describe('workspace artifact orphan sweep scheduling', () => {
+  const identity = {
+    sandboxId: SANDBOX_ID,
+    allocationId: 'allocation-1',
+    wrapperInstanceId: 'wrapper-1',
+  };
+  const allocationState = {
+    kind: 'connected',
+    allocationId: 'allocation-1',
+    wrapperId: 'wrapper-1',
+  };
+
+  it('looks up the earliest orphan once per scheduling attempt and reuses it in reschedule', async () => {
+    const { index, sqlite } = await sqliteFixture();
+    sqlite
+      .prepare(
+        'INSERT INTO workspace_artifact_orphans (object_key, size_bytes, queued_at) VALUES (?, ?, ?)'
+      )
+      .run(`${SANDBOX_ID}/seed`, 1, 1);
+    let earliestLookups = 0;
+    const artifacts = {
+      ...index,
+      earliestOrphanAt: () => {
+        earliestLookups += 1;
+        return index.earliestOrphanAt();
+      },
+    };
+    const reschedules: Array<{ prefetched: unknown }> = [];
+    const platform = {
+      sandboxId: SANDBOX_ID,
+      env: () => ({ WORKSPACE_ARTIFACTS_BUCKET: {} }),
+      enqueue: <T>(task: () => Promise<T>) => task(),
+      reschedule: async (_state?: unknown, prefetched?: unknown) => {
+        reschedules.push({ prefetched });
+      },
+    } as unknown as Platform;
+    const storage = { getAlarm: async () => null } as unknown as DurableObjectStorage;
+    const owners = {
+      artifacts,
+      allocation: { read: async () => allocationState as never },
+    };
+
+    const reserved = await reserveArtifactUpload(platform, storage, owners, identity, {
+      relativePath: 'one.txt',
+      sizeBytes: 5,
+    });
+    expect(reserved.status).toBe('ok');
+    expect(earliestLookups).toBe(1);
+    expect(reschedules).toEqual([{ prefetched: { workspaceArtifactEarliestOrphanAt: 1 } }]);
+    if (reserved.status !== 'ok') throw new Error('reserve failed');
+
+    expect(
+      await commitArtifact(platform, storage, owners, identity, {
+        relativePath: 'one.txt',
+        objectKey: reserved.objectKey,
+        contentHash: HASH_A,
+        sizeBytes: 5,
+        contentType: 'text/plain',
+      })
+    ).toEqual({ status: 'committed', revision: 1 });
+    expect(earliestLookups).toBe(2);
+    expect(reschedules).toEqual([
+      { prefetched: { workspaceArtifactEarliestOrphanAt: 1 } },
+      { prefetched: { workspaceArtifactEarliestOrphanAt: 1 } },
+    ]);
+  });
+
+  it('keeps an earlier pending alarm and still looks up the earliest orphan once', async () => {
+    const { index, sqlite } = await sqliteFixture();
+    sqlite
+      .prepare(
+        'INSERT INTO workspace_artifact_orphans (object_key, size_bytes, queued_at) VALUES (?, ?, ?)'
+      )
+      .run(`${SANDBOX_ID}/seed`, 1, 1);
+    let earliestLookups = 0;
+    const artifacts = {
+      ...index,
+      earliestOrphanAt: () => {
+        earliestLookups += 1;
+        return index.earliestOrphanAt();
+      },
+    };
+    let reschedules = 0;
+    const platform = {
+      sandboxId: SANDBOX_ID,
+      env: () => ({ WORKSPACE_ARTIFACTS_BUCKET: {} }),
+      enqueue: <T>(task: () => Promise<T>) => task(),
+      reschedule: async () => {
+        reschedules += 1;
+      },
+    } as unknown as Platform;
+    const storage = {
+      getAlarm: async () => Date.now() + 1_000,
+    } as unknown as DurableObjectStorage;
+    const owners = {
+      artifacts,
+      allocation: { read: async () => allocationState as never },
+    };
+
+    const reserved = await reserveArtifactUpload(platform, storage, owners, identity, {
+      relativePath: 'one.txt',
+      sizeBytes: 5,
+    });
+    expect(reserved.status).toBe('ok');
+    expect(earliestLookups).toBe(1);
+    expect(reschedules).toBe(0);
   });
 });

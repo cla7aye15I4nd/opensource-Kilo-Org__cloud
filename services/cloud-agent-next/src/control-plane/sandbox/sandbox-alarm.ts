@@ -40,7 +40,7 @@ import {
   type RouteRecord,
 } from './routes.js';
 import type { WorkspaceProcesses } from './workspace-processes.js';
-import type { Platform } from './platform.js';
+import type { Platform, PrefetchedAlarmLookups } from './platform.js';
 import { type WorkspaceLeaseState } from './workspace-lease.js';
 import {
   factoryWorkspaceStopAt,
@@ -90,6 +90,10 @@ type PrefetchedProviderDeadline = {
   allocationId: string;
   providerRef: string;
   outcome: { ok: true; deadline: ProviderDeadline | undefined } | { ok: false; error: unknown };
+};
+
+type PrefetchedAlarmCandidates = PrefetchedAlarmLookups & {
+  providerDeadline?: PrefetchedProviderDeadline;
 };
 
 function obligationBackedOff(
@@ -225,6 +229,8 @@ export async function runSandboxAlarm(
       }),
     ]);
     const prefetchedDeadline = await prefetchPromise;
+    const prefetchedCandidates: PrefetchedAlarmCandidates | undefined =
+      prefetchedDeadline === undefined ? undefined : { providerDeadline: prefetchedDeadline };
     const deferredArm = renewalDue;
     let expiredRoutes: RouteRecord[] | null = null;
     let expiredContext: RouteContext | null = null;
@@ -443,7 +449,7 @@ export async function runSandboxAlarm(
               owners,
               backoff,
               await owners.allocation.read(),
-              prefetchedDeadline
+              prefetchedCandidates
             );
           }
         }
@@ -497,7 +503,7 @@ export async function runSandboxAlarm(
             owners,
             backoff,
             await owners.allocation.read(),
-            prefetchedDeadline
+            prefetchedCandidates
           );
         }
       });
@@ -673,13 +679,14 @@ async function alarmCandidates(
   db: AlarmDatabase,
   owners: SandboxAlarmOwners,
   state: AllocationState,
-  prefetchedDeadline?: PrefetchedProviderDeadline
+  prefetched?: PrefetchedAlarmCandidates
 ): Promise<AlarmCandidate<SandboxAlarmObligation>[]> {
   // The one alarm is the earliest of the allocation timers and the route
   // preparation deadlines, so a hung wrapper's route cannot outlive its
   // preparation attempt.
   const allocationAt = allocationAlarmAt(platform, db, owners, state);
   const routes = await listRoutes(db);
+  const prefetchedDeadline = prefetched?.providerDeadline;
   const deadline =
     prefetchedDeadline !== undefined && providerDeadlineStillCurrent(prefetchedDeadline, state)
       ? prefetchedDeadline.outcome.ok
@@ -837,7 +844,11 @@ async function alarmCandidates(
     },
     {
       obligations: [SANDBOX_ALARM_OBLIGATIONS.workspaceArtifactSweep],
-      at: nextWorkspaceArtifactOrphanSweepAt(platform, owners),
+      at: nextWorkspaceArtifactOrphanSweepAt(
+        platform,
+        owners,
+        prefetched?.workspaceArtifactEarliestOrphanAt
+      ),
     },
     {
       // A dispatch in flight enforces its own deadline; backing off avoids a tight alarm loop
@@ -868,10 +879,10 @@ async function maintenanceAlarmAt(
   state: AllocationState,
   backoff: SandboxAlarmBackoff,
   now = Date.now(),
-  prefetchedDeadline?: PrefetchedProviderDeadline
+  prefetched?: PrefetchedAlarmCandidates
 ): Promise<number | null> {
   return nextAlarmAfterFailure(
-    await alarmCandidates(platform, storage, db, owners, state, prefetchedDeadline),
+    await alarmCandidates(platform, storage, db, owners, state, prefetched),
     backoff,
     now
   );
@@ -885,7 +896,7 @@ export async function armSandboxAlarm(
   owners: SandboxAlarmOwners,
   backoff: SandboxAlarmBackoff,
   state: AllocationState,
-  prefetchedDeadline?: PrefetchedProviderDeadline
+  prefetched?: PrefetchedAlarmCandidates
 ): Promise<void> {
   const now = Date.now();
   pruneExpiredBackoff(backoff, now);
@@ -897,7 +908,7 @@ export async function armSandboxAlarm(
     state,
     backoff,
     now,
-    prefetchedDeadline
+    prefetched
   );
   const target = firstAlarmAt(maintenanceAt, owners.status.alarmAt());
   // The runtime clamps a scheduled past instant to now. Clamp the computed

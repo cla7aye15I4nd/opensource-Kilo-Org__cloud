@@ -716,14 +716,15 @@ export class SandboxControlV2 extends DurableObject<Env> {
               event,
               commit
             ),
-      reschedule: async state =>
+      reschedule: async (state, prefetched) =>
         armSandboxAlarm(
           this.platform,
           this.ctx.storage,
           this.db,
           this.allOwners,
           this.alarmBackoff,
-          state ?? (await this.owners.allocation.read())
+          state ?? (await this.owners.allocation.read()),
+          prefetched
         ),
       armBy: at => armSandboxAlarmBy(this.ctx.storage, at),
     };
