@@ -348,18 +348,18 @@ test('packed bins are nonempty bounded and deterministic', () => {
     assert.equal(bin.runner, MED);
     // The heaviest packed member weighs 68s and runs alone in its lane,
     // so no predicted bin wall exceeds it; light lanes balance near the
-    // 22s target instead of the old 70s lane budget.
+    // 32s target instead of the old 70s lane budget.
     assert.ok(bin.predictedSeconds <= 68, `bin ${bin.bin} predicted ${bin.predictedSeconds}`);
   }
 });
 
-test('lane budget is 22s with two concurrent lanes per warm bin', () => {
-  assert.equal(TARGET_LANE_SECONDS, 22);
+test('lane budget is 32s with two concurrent lanes per warm bin', () => {
+  assert.equal(TARGET_LANE_SECONDS, 32);
   assert.equal(MAX_BINS, 96);
   assert.equal(PACKED_CONCURRENCY, 2);
 });
 
-test('light lanes stay within the 22s lane target on broad selection', () => {
+test('light lanes stay within the 32s lane target on broad selection', () => {
   const { matrix } = packMatrix(broad(), { enabled: true, runnerMedium: MED, runnerDefault: DEF });
   let lightLanes = 0;
   for (const bin of matrix.filter(r => r.bin)) {
@@ -479,9 +479,9 @@ test('heavy workerd suites never share a packed bin', () => {
 });
 
 test('mixed heavy and light selection packs without counting heavy solo-lane seconds', () => {
-  // Heavy rows (63s + 59s + 30s, same workspace) plus seven light rows (45s).
-  // Heavy rows each get a closed solo bin; the light rows pack into two more
-  // bins, so the selection uses 5 bins without stacking a heavy lane.
+  // Heavy rows (63s + 59s, same workspace) plus a 30s light row and seven other
+  // light rows (45s). Heavy rows each get a closed solo bin; the light rows
+  // pack into two more bins, so the selection uses 4 bins without stacking a heavy lane.
   const rows = [
     row('auto-routing-benchmark', 'services/auto-routing-benchmark', 'vitest-3'),
     row('auto-routing-benchmark', 'services/auto-routing-benchmark', 'deploy-1'),
@@ -507,7 +507,7 @@ test('mixed heavy and light selection packs without counting heavy solo-lane sec
     weights,
   });
   const packed = matrix.filter(r => r.bin);
-  assert.equal(packed.length, 5, `packed into ${packed.length} bins`);
+  assert.equal(packed.length, 4, `packed into ${packed.length} bins`);
   assert.deepEqual(ids(flat(matrix)), ids(rows));
   for (const bin of packed) {
     assert.ok(bin.members.length >= 1 && bin.members.length <= MAX_MEMBERS_PER_BIN);
@@ -690,7 +690,7 @@ test('light rows reserve enough first-fit-decreasing lanes to stay within the la
     weights: weightByName,
   });
   const packed = matrix.filter(r => r.bin);
-  assert.equal(packed.length, 4);
+  assert.equal(packed.length, 3);
   assert.deepEqual(ids(flat(matrix)), ids(rows));
   for (const bin of packed) {
     for (const lane of [0, 1]) {
@@ -721,7 +721,7 @@ test('light rows reserve the exact first-fit-decreasing lane count', () => {
     weights: weightByName,
   });
   const packed = matrix.filter(r => r.bin);
-  assert.equal(packed.length, 3);
+  assert.equal(packed.length, 2);
   assert.deepEqual(ids(flat(matrix)), ids(rows));
   for (const bin of packed) {
     for (const lane of [0, 1]) {
@@ -738,8 +738,8 @@ test('light rows reserve the exact first-fit-decreasing lane count', () => {
 
 test('same-workspace heavy plus non-divisible light rows allocate enough packed bins', () => {
   // auto-routing-benchmark#vitest-1..4 are all packable non-solo suites in one workspace.
-  // One 45s heavy row + three 20s light rows (60s total, but no two 20s rows fit in a 22s lane)
-  // require 4 bins (1 heavy + 3 light), whereas count + ceil(60/30) would only allocate 3.
+  // One 45s heavy row + three 20s light rows require 4 bins (1 heavy + 3 light), because
+  // the same workspace's three 20s rows cannot share a bin.
   const rows = [
     row('auto-routing-benchmark', 'services/auto-routing-benchmark', 'vitest-1', MED),
     row('auto-routing-benchmark', 'services/auto-routing-benchmark', 'vitest-2', MED),
@@ -776,8 +776,8 @@ test('same-workspace heavy plus non-divisible light rows allocate enough packed 
   assert.equal(lightBins.length, 3, 'each 20s same-workspace light row gets its own non-heavy bin');
   for (const bin of lightBins) {
     assert.ok(
-      bin.predictedSeconds <= 22,
-      `light bin stays within 22s target (${bin.predictedSeconds}s)`
+      bin.predictedSeconds <= TARGET_LANE_SECONDS,
+      `light bin stays within ${TARGET_LANE_SECONDS}s target (${bin.predictedSeconds}s)`
     );
   }
 });

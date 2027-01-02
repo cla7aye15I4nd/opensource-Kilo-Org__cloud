@@ -249,16 +249,16 @@ function eligibleCaseCatalog() {
       makeTask({
         key: 'ci/web-test/shard-1',
         obligations: ['web-test/shard-1'],
-        input: { kind: 'web-test-shard', mode: 'full', shard: 1, shardTotal: 96 },
+        input: { kind: 'web-test-shard', mode: 'full', shard: 1, shardTotal: 64 },
       }),
     ],
     [
       'web-test-shard full postgres',
       makeTask({
-        key: 'ci/web-test/shard-96',
+        key: 'ci/web-test/shard-64',
         profile: 'postgres',
-        obligations: ['web-test/shard-96'],
-        input: { kind: 'web-test-shard', mode: 'full', shard: 96, shardTotal: 96 },
+        obligations: ['web-test/shard-64'],
+        input: { kind: 'web-test-shard', mode: 'full', shard: 64, shardTotal: 64 },
       }),
     ],
     [
@@ -330,7 +330,7 @@ test('postgres web-test-shard full hints key off the postgres profile and lane',
       key: 'ci/web-test/shard-64',
       profile: 'postgres',
       obligations: ['web-test/shard-64'],
-      input: { kind: 'web-test-shard', mode: 'full', shard: 64, shardTotal: 96 },
+      input: { kind: 'web-test-shard', mode: 'full', shard: 64, shardTotal: 64 },
     });
   for (const event of ['merge_group', 'push']) {
     const task = build();
@@ -347,7 +347,7 @@ test('postgres web-test-shard full hints key off the postgres profile and lane',
   const pureShard = makeTask({
     key: 'ci/web-test/shard-1',
     obligations: ['web-test/shard-1'],
-    input: { kind: 'web-test-shard', mode: 'full', shard: 1, shardTotal: 96 },
+    input: { kind: 'web-test-shard', mode: 'full', shard: 1, shardTotal: 64 },
   });
   attachTreeCacheHints(
     attachArgs({
@@ -719,13 +719,13 @@ test('disallowed task kinds and malformed inputs emit no hints', () => {
     [
       'web-test-shard full shard past total',
       'ci',
-      { kind: 'web-test-shard', mode: 'full', shard: 97, shardTotal: 96 },
-      'ci/web-test/shard-97',
+      { kind: 'web-test-shard', mode: 'full', shard: 65, shardTotal: 64 },
+      'ci/web-test/shard-65',
     ],
     [
       'web-test-shard full zero shard',
       'ci',
-      { kind: 'web-test-shard', mode: 'full', shard: 0, shardTotal: 96 },
+      { kind: 'web-test-shard', mode: 'full', shard: 0, shardTotal: 64 },
       'ci/web-test/shard-1',
     ],
     [
@@ -735,7 +735,7 @@ test('disallowed task kinds and malformed inputs emit no hints', () => {
         kind: 'web-test-shard',
         mode: 'full',
         shard: 1,
-        shardTotal: 96,
+        shardTotal: 64,
         files: ['apps/web/src/a.test.ts'],
       },
       'ci/web-test/shard-1',

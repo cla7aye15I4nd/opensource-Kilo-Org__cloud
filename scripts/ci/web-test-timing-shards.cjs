@@ -16,7 +16,7 @@ const API_ROUTE_WEIGHT = 3;
 const UNIT_WEIGHT = 1;
 const FILE_SIZE_WEIGHT_BYTES = 40_000;
 
-// Files that occupied the 96-shard web-test tail on 2027-01-02 (shards 30,
+// Files that occupied the former 96-shard web-test tail on 2027-01-02 (shards 30,
 // 14, 21, 52, and 46). Their path categories underestimate measured duration
 // by 2-11x, so LPT packed several of them onto one shard. Give each its
 // measured weight (ceil(measuredMs / 1300), preserving the category scale)

@@ -2859,7 +2859,7 @@ test('web-test full shards partition every Jest file once and keep Postgres test
   assert.equal(
     coveredWebFiles.size,
     webFiles.length,
-    '100% of apps/web test files are covered across the 96 shards'
+    '100% of apps/web test files are covered across the 64 shards'
   );
   for (const file of webFiles) {
     if (!webTestShards.requiresPostgres(file)) continue;
@@ -3010,7 +3010,7 @@ test('kwf-plan runs from a sparse policy checkout without apps/ and keeps pure w
   }
 });
 
-test('partition drift and protected changed files fail closed to postgres for all 96 shards', () => {
+test('partition drift and protected changed files fail closed to postgres for all 64 shards', () => {
   const { dir, base, git } = fixture;
   try {
     git(['reset', '--quiet', '--hard', base]);

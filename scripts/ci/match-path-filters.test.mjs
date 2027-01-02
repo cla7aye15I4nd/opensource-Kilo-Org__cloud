@@ -53,9 +53,9 @@ test('explicit full forces every filter even when main was reused', () => {
   assert.equal(out.web_test_mode, 'full');
   assert.equal(
     out.web_test_shards,
-    '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96]'
+    '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64]'
   );
-  assert.equal(out.web_test_shard_count, '96');
+  assert.equal(out.web_test_shard_count, '64');
   assert.equal(JSON.parse(out.uts_postgres_suites).length, 6);
 });
 
@@ -80,7 +80,7 @@ test('invalid base fails closed by enabling every filter and full web tests', ()
   assert.equal(out.web_test_mode, 'full');
   assert.equal(
     out.web_test_shards,
-    '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96]'
+    '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64]'
   );
 });
 
@@ -199,7 +199,7 @@ test('web-test from test_only files requires a Jest test under apps/web', () => 
   );
 });
 
-test('scoped PR and merge_group web source changes select related web test mode while push selects full 96 shards', () => {
+test('scoped PR and merge_group web source changes select related web test mode while push selects full 64 shards', () => {
   for (const eventName of ['pull_request', 'merge_group']) {
     const out = evaluateFilters({
       changedFiles: ['apps/web/src/routers/user-router.ts'],
@@ -229,9 +229,9 @@ test('scoped PR and merge_group web source changes select related web test mode 
   assert.equal(push.web_test_mode, 'full');
   assert.equal(
     push.web_test_shards,
-    '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96]'
+    '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64]'
   );
-  assert.equal(push.web_test_shard_count, '96');
+  assert.equal(push.web_test_shard_count, '64');
 });
 
 test('related web-test shard count uses the six-worker estimate with narrow fast paths', () => {
@@ -387,7 +387,7 @@ test('merge_group fails closed to full web tests for shared inputs, too many fil
     assert.equal(out.web_test_mode, 'full', label);
     assert.equal(
       out.web_test_shards,
-      '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96]',
+      '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64]',
       label
     );
     assert.deepEqual(JSON.parse(out.web_test_files), [], label);
@@ -401,7 +401,7 @@ test('merge_group fails closed to full web tests for shared inputs, too many fil
   assert.equal(invalidBase.web_test_mode, 'full');
   assert.equal(
     invalidBase.web_test_shards,
-    '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96]'
+    '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64]'
   );
 
   const empty = evaluateFilters({
@@ -1294,7 +1294,7 @@ test('the --full command line selects every filter without a diff', () => {
       })
   );
   assert.equal(outputs.web_test_mode, 'full');
-  assert.equal(outputs.web_test_shard_count, '96');
+  assert.equal(outputs.web_test_shard_count, '64');
   assert.equal(outputs.web_test_files, '[]');
   assert.equal(outputs.test_scripts, 'true');
   assert.equal(outputs.test_scripts_db, 'true');
@@ -1340,7 +1340,7 @@ test('WEB_SOURCE_GUARD_TESTS covers every readdirSync-based Jest test under web,
   assert.deepEqual(nonexistent, [], 'Every WEB_SOURCE_GUARD_TESTS path must exist on disk');
 });
 
-test('PR touching both web source and another workspace falls back to full 96-shard web-test', () => {
+test('PR touching both web source and another workspace falls back to full 64-shard web-test', () => {
   const mixed = evaluateFilters({
     changedFiles: [
       'apps/web/src/routers/user-router.ts',
@@ -1353,7 +1353,7 @@ test('PR touching both web source and another workspace falls back to full 96-sh
   assert.equal(mixed.web_test_mode, 'full');
   assert.equal(
     mixed.web_test_shards,
-    '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96]'
+    '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64]'
   );
 
   const withDocs = evaluateFilters({
@@ -1885,7 +1885,7 @@ test('related web shard sizing falls back to the high-fanout heuristic when the 
   }
 });
 
-test('bounded related web mode keeps 35 low-fanout leaf files related instead of 96 full shards', () => {
+test('bounded related web mode keeps 35 low-fanout leaf files related instead of 64 full shards', () => {
   const root = mkdtempSync(join(tmpdir(), 'related-web-graph-bounded-leaves-'));
   try {
     const files = {};
@@ -1908,7 +1908,7 @@ test('bounded related web mode keeps 35 low-fanout leaf files related instead of
       eventName: 'pull_request',
       repoDir: root,
     });
-    // 21 guards + 35 reachable light leaf tests = 56 -> 6 shards, not 96 full.
+    // 21 guards + 35 reachable light leaf tests = 56 -> 6 shards, not 64 full.
     assert.equal(out.web_test_mode, 'related-sharded');
     assert.equal(out.web_test_shard_count, '6');
     assert.equal(JSON.parse(out.web_test_shards).length, 6);
@@ -1939,9 +1939,9 @@ test('bounded related web mode escalates high-fanout hubs above the weighted tes
       eventName: 'pull_request',
       repoDir: root,
     });
-    // 21 guards + 93 router tests weighted 3x = 300 > 240 -> full 96 shards.
+    // 21 guards + 93 router tests weighted 3x = 300 > 240 -> full 64 shards.
     assert.equal(out.web_test_mode, 'full');
-    assert.equal(out.web_test_shard_count, '96');
+    assert.equal(out.web_test_shard_count, '64');
     assert.deepEqual(JSON.parse(out.web_test_files), []);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -1962,7 +1962,7 @@ test('bounded related web mode keeps the 30-file fallback cutoff when the graph 
     eventName: 'pull_request',
   });
   assert.equal(noRepoDir.web_test_mode, 'full');
-  assert.equal(noRepoDir.web_test_shard_count, '96');
+  assert.equal(noRepoDir.web_test_shard_count, '64');
   assert.deepEqual(JSON.parse(noRepoDir.web_test_files), []);
 
   const root = mkdtempSync(join(tmpdir(), 'related-web-graph-bounded-fallback-'));
@@ -1983,7 +1983,7 @@ test('bounded related web mode keeps the 30-file fallback cutoff when the graph 
     write('apps/web/tsconfig.json', '{ "compilerOptions": { "paths": { "@/*": [');
     const broken = select();
     assert.equal(broken.web_test_mode, 'full');
-    assert.equal(broken.web_test_shard_count, '96');
+    assert.equal(broken.web_test_shard_count, '64');
     assert.deepEqual(JSON.parse(broken.web_test_files), []);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -2017,7 +2017,7 @@ test('bounded related web mode escalates above 120 changed web files to full sha
       repoDir: root,
     });
     assert.equal(overCeiling.web_test_mode, 'full');
-    assert.equal(overCeiling.web_test_shard_count, '96');
+    assert.equal(overCeiling.web_test_shard_count, '64');
     assert.deepEqual(JSON.parse(overCeiling.web_test_files), []);
   } finally {
     rmSync(root, { recursive: true, force: true });

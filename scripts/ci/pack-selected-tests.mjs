@@ -20,10 +20,12 @@ export const PACKED_CONCURRENCY = 2;
 export const VENDOR_CONCURRENCY = 1;
 // Lane budget in seconds. At 70s a packed job ran 68-70s of tests plus
 // ~20s of setup and wait, so a typical PR paid ~90s for its slowest bin.
-// At 22s heavy workspaces run in their own lane instead of stacking behind
-// each other; the workerd suites and any member heavier than the target still
+// Post-OverlayFS checkout is 0.34s instead of 20s, so the old 22s lane
+// target left packed bins underfilled (106 bins at 23.9s p50). At 32s
+// heavy workspaces run in their own lane instead of stacking behind each
+// other; the workerd suites and any member heavier than the target still
 // run solo in their lane (see packMatrix).
-export const TARGET_LANE_SECONDS = 22;
+export const TARGET_LANE_SECONDS = 32;
 export const MIN_PACKED_ROWS = 10;
 export const UNKNOWN_WEIGHT_SECONDS = 45;
 export const PACKED_TIMEOUT_MINUTES = 30;

@@ -831,7 +831,7 @@ test('resolveTaskCommand rejects unknown kinds, shell strings and invalid shard 
     /must be mobile test files/
   );
   rejects({ kind: 'extension-e2e-shard', shard: 5, total: 4 }, /out of range/);
-  rejects({ kind: 'web-test-shard', mode: 'full', shard: 97, shardTotal: 96 }, /1\.\.96/);
+  rejects({ kind: 'web-test-shard', mode: 'full', shard: 65, shardTotal: 64 }, /1\.\.64/);
   rejects(
     { kind: 'web-test-shard', mode: 'related', files: ['../etc/passwd'] },
     /safe relative path/
@@ -1473,7 +1473,7 @@ process.exit(0);
       taskKey: 'ci/web-test-shard',
       suite: 'ci',
       profile: 'postgres',
-      input: { kind: 'web-test-shard', mode: 'full', shard: 1, shardTotal: 96 },
+      input: { kind: 'web-test-shard', mode: 'full', shard: 1, shardTotal: 64 },
     },
     { cwd: workDir, stream: false }
   );
@@ -2488,7 +2488,7 @@ test('kwf-task argv, cwd and env contracts mirror the real workflow steps', () =
     'related web-test-shard pins selective test execution off'
   );
   const webFull = resolveTaskCommand(
-    task({ input: { kind: 'web-test-shard', mode: 'full', shard: 1, shardTotal: 96 } })
+    task({ input: { kind: 'web-test-shard', mode: 'full', shard: 1, shardTotal: 64 } })
   );
   assert.equal(
     webFull.steps.at(-1).env.BLACKSMITH_TEST_SELECTION,
@@ -2719,7 +2719,7 @@ test('repo-guards stays zero-install while node task kinds install first', () =>
     ['format-check', {}],
     ['lint-group', { group: 'web-1', affected: affectedFixture }],
     ['typecheck-group', { group: 'web', affected: affectedFixture }],
-    ['web-test-shard', { mode: 'full', shard: 1, shardTotal: 96 }],
+    ['web-test-shard', { mode: 'full', shard: 1, shardTotal: 64 }],
     ['mobile-typecheck', { trpcOnly: false }],
     ['mobile-lint', {}],
     ['mobile-test-shard', { shard: 1, total: 24 }],
@@ -3923,7 +3923,7 @@ test('web-test shard tasks default JEST_MAX_WORKERS to 6 and honor caller overri
   try {
     delete process.env.JEST_MAX_WORKERS;
     assert.equal(
-      resolvedWorkers({ kind: 'web-test-shard', mode: 'full', shard: 1, shardTotal: 96 }),
+      resolvedWorkers({ kind: 'web-test-shard', mode: 'full', shard: 1, shardTotal: 64 }),
       '6',
       'full web shard caps Jest workers to the 8-vCPU container cgroup'
     );
@@ -3940,7 +3940,7 @@ test('web-test shard tasks default JEST_MAX_WORKERS to 6 and honor caller overri
     );
     process.env.JEST_MAX_WORKERS = '3';
     assert.equal(
-      resolvedWorkers({ kind: 'web-test-shard', mode: 'full', shard: 2, shardTotal: 96 }),
+      resolvedWorkers({ kind: 'web-test-shard', mode: 'full', shard: 2, shardTotal: 64 }),
       '3',
       'caller-provided worker count is honored'
     );
