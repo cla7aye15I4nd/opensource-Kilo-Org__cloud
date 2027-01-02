@@ -2281,6 +2281,18 @@ describe('runInfisicalAuditExport with Workers OIDC', () => {
     ['oidc_login_invalid_response', () => Response.json({ expiresIn: 3600 })],
     ['oidc_login_invalid_response', () => Response.json({ accessToken: 'short-lived-access' })],
     ['oidc_login_invalid_response', () => new Response('not json', { status: 200 })],
+    [
+      'oidc_login_invalid_response',
+      () =>
+        new Response(
+          new Uint8Array([
+            ...new TextEncoder().encode('{"accessToken":"'),
+            0xff,
+            ...new TextEncoder().encode('","expiresIn":3600}'),
+          ]),
+          { status: 200 }
+        ),
+    ],
   ])('fails closed with %s when the login is refused or malformed', async (detail, login) => {
     await resetCursor();
     const getToken = vi.fn(async () => 'workers-oidc-jwt');

@@ -392,6 +392,7 @@
         "services/cloud-agent-next/src/**/*.ts",
         "services/sts/src/**/*.ts",
         "services/session-ingest/src/**/*.ts",
+        "services/audit-relay/src/**/*.ts",
         "apps/web/src/lib/**/*.ts"
       ],
       "excludeFiles": [
