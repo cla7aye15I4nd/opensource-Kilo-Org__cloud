@@ -13,10 +13,19 @@ import { createHmac } from 'node:crypto';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test, { type TestContext } from 'node:test';
+import test, { after, before, type TestContext } from 'node:test';
 import { assertDisjointPorts, verifyInstanceTeardown } from './acceptance';
 import { startBoundaryMocks, type BoundaryMocks } from './mocks';
 import type { OwnershipRecord } from './plan';
+import { acquirePortTestLock } from '../../test-port-lock';
+
+let releasePortTestLock: (() => Promise<void>) | undefined;
+before(async () => {
+  releasePortTestLock = await acquirePortTestLock();
+});
+after(async () => {
+  await releasePortTestLock?.();
+});
 
 const mockInput = {
   ports: { mailgun: 0, turnstile: 0, stytch: 0, stripe: 0 },

@@ -12,23 +12,71 @@ import {
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
-import test, { type TestContext } from 'node:test';
+import test, { after, before, type TestContext } from 'node:test';
 import {
   cleanupIsolatedInstance,
+  isVanishedProcError,
   prepareNextApp,
   probeHttp,
   procGroupOwnsListener,
+  processGroups,
+  processGroupsFromProc,
   recordService,
   startLongRunning,
   stopServiceGroups,
 } from './lifecycle';
 import { planIsolatedEnvironment, writeConnectionDescriptor, writeIsolatedPlanFiles } from './plan';
 import { tempBundle } from './test-bundle';
+import { acquirePortTestLock } from '../../test-port-lock';
+
+let releasePortTestLock: (() => Promise<void>) | undefined;
+before(async () => {
+  releasePortTestLock = await acquirePortTestLock();
+});
+after(async () => {
+  await releasePortTestLock?.();
+});
 
 function worktree(t: TestContext) {
   const directory = mkdtempSync(join(tmpdir(), 'local-lifecycle-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   return directory;
+}
+
+function procStat(
+  pid: number,
+  options: { comm?: string; state?: string; groupId?: number; startedAt?: string } = {}
+): string {
+  const { comm = 'node', state = 'S', groupId = pid, startedAt = '123456789' } = options;
+  const fields = [
+    state,
+    '1',
+    String(groupId),
+    '1',
+    '0',
+    '0',
+    '0',
+    '0',
+    '0',
+    '0',
+    '0',
+    '0',
+    '0',
+    '0',
+    '0',
+    '0',
+    '0',
+    '1',
+    '0',
+    startedAt,
+  ];
+  return `${pid} (${comm}) ${fields.join(' ')}\n`;
+}
+
+function writeProcEntry(procRoot: string, pid: number, stat?: string): void {
+  const directory = join(procRoot, String(pid));
+  mkdirSync(directory, { recursive: true });
+  if (stat !== undefined) writeFileSync(join(directory, 'stat'), stat);
 }
 
 void test('readiness rejects server failures even for probes without an explicit status list', async t => {
@@ -46,6 +94,98 @@ void test('readiness rejects server failures even for probes without an explicit
   status = 404;
   assert.equal(await probeHttp(url), true);
   assert.equal(await probeHttp(url, { expectStatus: [200] }), false);
+});
+
+void test('Linux process table fallback parses proc stat fields and skips vanished or zombie entries', t => {
+  const procRoot = worktree(t);
+  writeFileSync(join(procRoot, 'self'), 'ignored');
+  writeProcEntry(
+    procRoot,
+    process.pid,
+    procStat(process.pid, { comm: 'node (worker) extra', groupId: 2000, startedAt: '111' })
+  );
+  writeProcEntry(
+    procRoot,
+    4242,
+    procStat(4242, { comm: 'a b)c', groupId: 1234, startedAt: '222' })
+  );
+  writeProcEntry(procRoot, 4243, procStat(4243, { state: 'Z', groupId: 1234, startedAt: '333' }));
+  writeProcEntry(procRoot, 4244);
+  writeProcEntry(procRoot, 4245, 'malformed\n');
+
+  const groups = processGroupsFromProc(procRoot);
+
+  assert.deepEqual(groups.get(2000), new Map([[process.pid, '111']]));
+  assert.deepEqual(groups.get(1234), new Map([[4242, '222']]));
+  assert.equal(groups.has(4243), false);
+  assert.equal(groups.has(4244), false);
+  assert.equal(groups.has(4245), false);
+});
+
+void test('proc stat race detection only ignores vanished entries', () => {
+  const withCode = (code: string) => Object.assign(new Error(code), { code });
+  assert.equal(isVanishedProcError(withCode('ENOENT')), true);
+  assert.equal(isVanishedProcError(withCode('ESRCH')), true);
+  assert.equal(isVanishedProcError(withCode('EACCES')), false);
+  assert.equal(isVanishedProcError(new Error('missing')), false);
+  assert.equal(isVanishedProcError('ENOENT'), false);
+});
+
+void test('Linux process table fallback rejects a table missing the current process', t => {
+  const procRoot = worktree(t);
+  writeProcEntry(procRoot, 4242, procStat(4242));
+
+  assert.throws(() => processGroupsFromProc(procRoot), /Cannot verify the local process table/);
+});
+
+void test('Linux process table fallback rethrows unexpected stat read errors', t => {
+  const procRoot = worktree(t);
+  mkdirSync(join(procRoot, '4242', 'stat'), { recursive: true });
+
+  assert.throws(
+    () => processGroupsFromProc(procRoot),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.notEqual(error.message, 'Cannot verify the local process table');
+      assert.equal((error as { code?: string }).code, 'EISDIR');
+      return true;
+    }
+  );
+});
+
+void test(
+  'ps lookup falls back to the proc table when ps is unavailable on Linux',
+  { skip: process.platform !== 'linux' },
+  t => {
+    const path = process.env.PATH;
+    process.env.PATH = worktree(t);
+    t.after(() => {
+      process.env.PATH = path;
+    });
+
+    const groups = processGroups();
+
+    assert.ok([...groups.values()].some(group => group.has(process.pid)));
+  }
+);
+
+void test('ps lookup rethrows non-ENOENT failures instead of reading proc', t => {
+  const binDir = worktree(t);
+  writeFileSync(join(binDir, 'ps'), '#!/bin/sh\nexit 7\n', { mode: 0o700 });
+  const path = process.env.PATH;
+  process.env.PATH = binDir;
+  t.after(() => {
+    process.env.PATH = path;
+  });
+
+  assert.throws(
+    () => processGroups(),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal((error as { status?: number }).status, 7);
+      return true;
+    }
+  );
 });
 
 void test('Linux socket fallback ignores a process that vanishes during the scan', t => {

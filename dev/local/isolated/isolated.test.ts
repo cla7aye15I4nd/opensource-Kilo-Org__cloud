@@ -14,7 +14,7 @@ import {
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test, { type TestContext } from 'node:test';
+import test, { after, before, type TestContext } from 'node:test';
 import {
   ISOLATED_BASE_PORTS,
   ISOLATED_MOCK_SERVICES,
@@ -42,6 +42,15 @@ import {
 } from './render';
 import { startBoundaryMocks } from './mocks';
 import { manifest, tempBundle } from './test-bundle';
+import { acquirePortTestLock } from '../../test-port-lock';
+
+let releasePortTestLock: (() => Promise<void>) | undefined;
+before(async () => {
+  releasePortTestLock = await acquirePortTestLock();
+});
+after(async () => {
+  await releasePortTestLock?.();
+});
 
 async function tempWorktree(t: TestContext) {
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'isolated-worktree-'));

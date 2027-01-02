@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 
 import {
   isPortlessServiceHealthy,
@@ -13,6 +13,15 @@ import {
   readEnvValueFromText,
   TUNNEL_URL_SOURCES,
 } from './tunnel-health';
+import { acquirePortTestLock } from '../test-port-lock';
+
+let releasePortTestLock: (() => Promise<void>) | undefined;
+before(async () => {
+  releasePortTestLock = await acquirePortTestLock();
+});
+after(async () => {
+  await releasePortTestLock?.();
+});
 
 function withTempRepo(files: Record<string, string>): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kilo-tunnel-health-'));

@@ -18,7 +18,7 @@ import {
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 
 import { z } from 'zod';
 
@@ -30,6 +30,15 @@ import {
   type LocalUtsAccount,
   type LocalUtsTokenOptions,
 } from './local-user-token';
+import { acquirePortTestLock } from '../../test-port-lock';
+
+let releasePortTestLock: (() => Promise<void>) | undefined;
+before(async () => {
+  releasePortTestLock = await acquirePortTestLock();
+});
+after(async () => {
+  await releasePortTestLock?.();
+});
 
 const ACCOUNT: LocalUtsAccount = { userId: 'user-local-1', email: 'seed@example.com' };
 const HANDOFF_KEY = 'local-handoff-key';

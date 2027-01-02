@@ -337,12 +337,66 @@ function removeIdentityContainer(plan: Stack): void {
   });
 }
 
-function processGroups(): Map<number, Map<number, string>> {
-  const output = execFileSync('ps', ['-A', '-o', 'pid=,pgid=,stat=,lstart='], {
-    env: { ...buildToolEnv(), LC_ALL: 'C' },
-    encoding: 'utf8',
-    timeout: 5000,
-  });
+function assertProcessTable(groups: Map<number, Map<number, string>>): void {
+  if (![...groups.values()].some(group => group.has(process.pid))) {
+    throw new Error('Cannot verify the local process table');
+  }
+}
+
+export function isVanishedProcError(error: unknown): boolean {
+  return (
+    error instanceof Error && 'code' in error && (error.code === 'ENOENT' || error.code === 'ESRCH')
+  );
+}
+
+export function processGroupsFromProc(procRoot = '/proc'): Map<number, Map<number, string>> {
+  const groups = new Map<number, Map<number, string>>();
+  for (const entry of readdirSync(procRoot)) {
+    if (!/^\d+$/.test(entry)) continue;
+    let stat: string;
+    try {
+      stat = readFileSync(join(procRoot, entry, 'stat'), 'utf8');
+    } catch (error) {
+      if (isVanishedProcError(error)) continue;
+      throw error;
+    }
+    const commandEnd = stat.lastIndexOf(')');
+    if (commandEnd === -1) continue;
+    const fields = stat
+      .slice(commandEnd + 2)
+      .trim()
+      .split(/\s+/);
+    const status = fields[0];
+    const groupId = Number(fields[2]);
+    const startedAt = fields[19];
+    if (!status || status.startsWith('Z') || !Number.isInteger(groupId) || !startedAt) continue;
+    const group = groups.get(groupId) ?? new Map<number, string>();
+    group.set(Number(entry), startedAt);
+    groups.set(groupId, group);
+  }
+  assertProcessTable(groups);
+  return groups;
+}
+
+export function processGroups(): Map<number, Map<number, string>> {
+  let output: string;
+  try {
+    output = execFileSync('ps', ['-A', '-o', 'pid=,pgid=,stat=,lstart='], {
+      env: { ...buildToolEnv(), LC_ALL: 'C' },
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+  } catch (error) {
+    if (
+      process.platform === 'linux' &&
+      error instanceof Error &&
+      'code' in error &&
+      error.code === 'ENOENT'
+    ) {
+      return processGroupsFromProc();
+    }
+    throw error;
+  }
   const groups = new Map<number, Map<number, string>>();
   for (const row of output.trim().split('\n')) {
     const [pid, groupId, status, ...started] = row.trim().split(/\s+/);
@@ -351,9 +405,7 @@ function processGroups(): Map<number, Map<number, string>> {
     group.set(Number(pid), started.join(' '));
     groups.set(Number(groupId), group);
   }
-  if (![...groups.values()].some(group => group.has(process.pid))) {
-    throw new Error('Cannot verify the local process table');
-  }
+  assertProcessTable(groups);
   return groups;
 }
 

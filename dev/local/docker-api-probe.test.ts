@@ -1,8 +1,17 @@
 import assert from 'node:assert/strict';
 import * as http from 'node:http';
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 
 import { probeDockerApi } from './docker-api-probe';
+import { acquirePortTestLock } from '../test-port-lock';
+
+let releasePortTestLock: (() => Promise<void>) | undefined;
+before(async () => {
+  releasePortTestLock = await acquirePortTestLock();
+});
+after(async () => {
+  await releasePortTestLock?.();
+});
 
 async function listen(server: http.Server): Promise<number> {
   await new Promise<void>((resolve, reject) => {

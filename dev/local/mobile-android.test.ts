@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 
 import {
   androidEmulatorSession,
@@ -26,6 +26,15 @@ import {
   startAndroidEmulator,
 } from './mobile-android';
 import type { AndroidEnvironment } from './mobile-android';
+import { acquirePortTestLock } from '../test-port-lock';
+
+let releasePortTestLock: (() => Promise<void>) | undefined;
+before(async () => {
+  releasePortTestLock = await acquirePortTestLock();
+});
+after(async () => {
+  await releasePortTestLock?.();
+});
 
 const listeningEnv = { emulator: '/opt/android-sdk/emulator/emulator' } as AndroidEnvironment;
 
