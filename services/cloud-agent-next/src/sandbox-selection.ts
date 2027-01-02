@@ -178,11 +178,13 @@ export async function getSandboxSelectionCapabilities(
       enrolledByocOwner(env.BYOC_AWS_IDS, eligibility) !== undefined
   );
   // Every AWS size shares one connection, so read it once for the whole offer.
+  // Start it before the billing lookups so the independent reads overlap
+  // instead of serializing behind one another.
   const awsReady = offered.some(
     allocation => getSandboxAllocationProvider(allocation) === 'aws-ec2'
   )
-    ? await awsConnectionReady(env, eligibility, options?.ctx)
-    : true;
+    ? awsConnectionReady(env, eligibility, options?.ctx)
+    : Promise.resolve(true);
   const candidates = await Promise.all(
     offered.map(async allocation => {
       let unavailableReason = sandboxAllocationUnavailableReason(
@@ -194,7 +196,7 @@ export async function getSandboxSelectionCapabilities(
       if (
         getSandboxAllocationProvider(allocation) === 'aws-ec2' &&
         unavailableReason === undefined &&
-        !awsReady
+        !(await awsReady)
       ) {
         unavailableReason = 'AWS compute setup is not ready';
       }
@@ -365,17 +367,20 @@ export async function assertSandboxAllocationAvailable(
   owner: SelectionOwner,
   allocation: SandboxAllocation,
   capability?: SandboxAllocationCapability,
-  ctx?: SecretsExecutionContext
+  ctx?: SecretsExecutionContext,
+  precomputedCapabilities?: SandboxSelectionCapabilities
 ): Promise<void> {
   // Retired explicit choices are rejected with a specific reason; a saved value
   // is skipped before this check and falls through to the default.
   if (isRetiredSandboxAllocation(allocation)) {
     throw new TRPCError({ code: 'BAD_REQUEST', message: RETIRED_SANDBOX_ALLOCATION_MESSAGE });
   }
-  const capabilities = await getSandboxSelectionCapabilities(env, owner, {
-    ...(capability ? { capability } : {}),
-    ...(ctx === undefined ? {} : { ctx }),
-  });
+  const capabilities =
+    precomputedCapabilities ??
+    (await getSandboxSelectionCapabilities(env, owner, {
+      ...(capability ? { capability } : {}),
+      ...(ctx === undefined ? {} : { ctx }),
+    }));
   if (!capabilities.enabled) {
     throw new TRPCError({
       code: 'FORBIDDEN',

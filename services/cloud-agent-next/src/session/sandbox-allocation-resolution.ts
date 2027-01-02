@@ -242,6 +242,7 @@ export async function withTrustedCodeReviewAllocationFallback(
     internalServiceWorkload?: string;
     botGrantPlatform?: string;
     ctx?: SecretsExecutionContext;
+    capabilities?: SandboxSelectionCapabilities;
   }
 ): Promise<SessionCreateRequest> {
   const allocation = input.runtime?.sandboxAllocation;
@@ -264,7 +265,8 @@ export async function withTrustedCodeReviewAllocationFallback(
       { userId: args.userId, ...(orgId === undefined ? {} : { orgId }) },
       allocation,
       'review',
-      args.ctx
+      args.ctx,
+      args.capabilities
     );
     return input;
   } catch (error) {

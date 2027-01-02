@@ -315,6 +315,74 @@ describe('AWS BYOC enrollment and paid container billing', () => {
     ).resolves.toBeUndefined();
   });
 
+  it('overlaps AWS BYOC readiness with container billing lookups', async () => {
+    let resolveConnection!: (connection: unknown) => void;
+    fetchAwsByocConnectionMock.mockImplementation(
+      () =>
+        new Promise(resolve => {
+          resolveConnection = resolve;
+        })
+    );
+    const getBillingPolicy = vi.fn().mockResolvedValue({ policy: 'shadow', admitted: false });
+    const pending = getSandboxSelectionCapabilities(awsEnv(getBillingPolicy), owner);
+
+    // Both independent reads start while the AWS connection fetch is pending.
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+    expect(fetchAwsByocConnectionMock).toHaveBeenCalledTimes(1);
+    expect(getBillingPolicy).toHaveBeenCalledTimes(2);
+
+    resolveConnection({
+      organizationId: owner.orgId,
+      credentialId: '11111111-1111-4111-8111-111111111111',
+      setupStatus: 'ready',
+      credentialsEncrypted: {},
+    });
+    const capabilities = await pending;
+    expect(availableAllocations(capabilities)).toEqual(awsAllocations);
+  });
+
+  it('reuses precomputed capabilities without repeating billing or BYOC reads', async () => {
+    fetchAwsByocConnectionMock.mockResolvedValue({
+      organizationId: owner.orgId,
+      credentialId: '11111111-1111-4111-8111-111111111111',
+      setupStatus: 'ready',
+      credentialsEncrypted: {},
+    });
+    const getBillingPolicy = vi.fn().mockResolvedValue({ policy: 'shadow', admitted: false });
+    const env = awsEnv(getBillingPolicy);
+    const capabilities = await getSandboxSelectionCapabilities(env, owner);
+    getBillingPolicy.mockClear();
+    fetchAwsByocConnectionMock.mockClear();
+
+    await expect(
+      assertSandboxAllocationAvailable(env, owner, 'aws-ec2-8g', undefined, undefined, capabilities)
+    ).resolves.toBeUndefined();
+    await expect(
+      assertSandboxAllocationAvailable(
+        env,
+        owner,
+        'cloudflare-containers-standard-3',
+        undefined,
+        undefined,
+        capabilities
+      )
+    ).rejects.toMatchObject({
+      message: 'Paid compute billing is not enabled for this sandbox size',
+    });
+    await expect(
+      assertSandboxAllocationAvailable(
+        env,
+        owner,
+        'vercel-large',
+        undefined,
+        undefined,
+        capabilities
+      )
+    ).rejects.toThrow(RETIRED_SANDBOX_ALLOCATION_MESSAGE);
+    expect(getBillingPolicy).not.toHaveBeenCalled();
+    expect(fetchAwsByocConnectionMock).not.toHaveBeenCalled();
+  });
+
   it('keeps a personal account out of an organization-only enrollment', async () => {
     const getBillingPolicy = vi.fn().mockResolvedValue({ policy: 'charged', admitted: true });
     const env = awsEnv(getBillingPolicy);
