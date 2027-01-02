@@ -161,11 +161,11 @@ export function normalizeMissingPartText(part: Part): Part {
  * settled. An unsettled part carries no ordering evidence.
  *
  * The state is read defensively at every level: a part arriving from the wire
- * or a replay can carry no usable `state` at all, and ingest-frame compaction
- * persists a part with only `state.status`
- * (`services/cloud-agent-next/src/shared/ingest-frame.ts` `compactMessagePart`),
- * so a replayed terminal can arrive with no time. Either case carries no
- * ordering evidence.
+ * or a replay can carry no usable `state` at all, and ingest-frame persistence
+ * (`services/cloud-agent-next/src/shared/ingest-frame.ts`
+ * `slimPersistedKilocodeEvent`) retains `state.status` and `state.time` while
+ * dropping bulky metadata, yet a terminal state can still lack a numeric
+ * `time.end`. Either absence carries no ordering evidence.
  *
  * The caller's `part` is not guaranteed to be a part at all: a replay hands a
  * stored page's rows to readers with no event schema in front of them, so a
