@@ -71,7 +71,6 @@ type BudgetActiveRecord = {
   groupIndex: number;
   fileIndex: number;
   delta: number;
-  cumulative: number;
   placeholder: WorktreeFileRecord;
 };
 
@@ -90,8 +89,7 @@ export async function captureRootSnapshots(input: {
   }> = [];
   const active: BudgetActiveRecord[] = [];
   const limit = MAX_WORKTREE_SNAPSHOT_BYTES;
-  let omittedTotal = GROUPED_ENVELOPE_BYTES;
-  let currentTotal = omittedTotal;
+  let currentTotal = GROUPED_ENVELOPE_BYTES;
   for (const root of input.roots) {
     if (!isEnvironmentRoot(root)) {
       throw new Error('A multi-repository route names every repository');
@@ -123,25 +121,12 @@ export async function captureRootSnapshots(input: {
       recovery: capture.recovery,
       files: placeholders.slice(),
     });
-    omittedTotal += omittedDelta;
     currentTotal += omittedDelta;
-    if (currentTotal > limit) {
-      const activeTotal = active.length > 0 ? active[active.length - 1].cumulative : 0;
-      const maxActiveBytes = limit - (currentTotal - activeTotal);
-      let low = 0;
-      let high = active.length;
-      while (low < high) {
-        const middle = (low + high) >>> 1;
-        if (active[middle].cumulative <= maxActiveBytes) low = middle + 1;
-        else high = middle;
-      }
-      const keepCount = low;
-      for (let index = active.length - 1; index >= keepCount; index -= 1) {
-        const entry = active[index];
-        groups[entry.groupIndex].files[entry.fileIndex] = entry.placeholder;
-        currentTotal -= entry.delta;
-      }
-      active.length = keepCount;
+    while (currentTotal > limit) {
+      const entry = active.pop();
+      if (entry === undefined) break;
+      groups[entry.groupIndex].files[entry.fileIndex] = entry.placeholder;
+      currentTotal -= entry.delta;
     }
     for (let index = 0; index < files.length; index += 1) {
       const record = files[index];
@@ -155,12 +140,10 @@ export async function captureRootSnapshots(input: {
       currentTotal = nextTotal;
       const delta = recordBytes - placeholderSize;
       if (delta > 0) {
-        const previousCumulative = active.length > 0 ? active[active.length - 1].cumulative : 0;
         active.push({
           groupIndex,
           fileIndex: index,
           delta,
-          cumulative: previousCumulative + delta,
           placeholder: placeholders[index],
         });
       }
