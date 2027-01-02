@@ -12,6 +12,23 @@ const SANDBOX_ID = 'ses-11111111111141118111111111111111';
 const DIRECTORY = '/workspace/terminal';
 const CURRENT_WRAPPER = 'wr_current';
 
+type FakeListOptions = { prefix?: string; startAfter?: string; limit?: number };
+
+type ListCall = FakeListOptions & { keys: string[] };
+
+function listValues<T>(values: Map<string, unknown>, options?: FakeListOptions): Map<string, T> {
+  const listed = new Map<string, T>();
+  const keys = [...values.keys()]
+    .filter(key => !options?.prefix || key.startsWith(options.prefix))
+    .filter(key => options?.startAfter === undefined || key > options.startAfter)
+    .sort();
+  const limited = options?.limit === undefined ? keys : keys.slice(0, options.limit);
+  for (const key of limited) {
+    listed.set(key, structuredClone(values.get(key)) as T);
+  }
+  return listed;
+}
+
 function fakeStorage() {
   const values = new Map<string, unknown>();
   const storage = {
@@ -24,14 +41,8 @@ function fakeStorage() {
     async delete(keys: string | string[]): Promise<void> {
       for (const key of Array.isArray(keys) ? keys : [keys]) values.delete(key);
     },
-    async list<T = unknown>(options?: { prefix?: string }): Promise<Map<string, T>> {
-      const listed = new Map<string, T>();
-      for (const [key, value] of values) {
-        if (!options?.prefix || key.startsWith(options.prefix)) {
-          listed.set(key, structuredClone(value) as T);
-        }
-      }
-      return listed;
+    async list<T = unknown>(options?: FakeListOptions): Promise<Map<string, T>> {
+      return listValues<T>(values, options);
     },
   };
   return { storage, values };
@@ -120,29 +131,35 @@ function socket(tags: string[], attachment: unknown): FakeSocket {
 function fakeState(
   values: Map<string, unknown>,
   sockets: FakeSocket[],
-  putFailure?: (key: string) => boolean
+  putFailure?: (key: string) => boolean,
+  listCalls?: ListCall[],
+  onList?: (options?: FakeListOptions) => void,
+  onPut?: (key: string, value: unknown) => void
 ): DurableObjectState {
+  const storage = {
+    async get<T = unknown>(key: string): Promise<T | undefined> {
+      return structuredClone(values.get(key)) as T | undefined;
+    },
+    async put<T = unknown>(key: string, value: T): Promise<void> {
+      if (putFailure?.(key)) throw new Error('storage unavailable');
+      values.set(key, structuredClone(value));
+      onPut?.(key, value);
+    },
+    async delete(keys: string | string[]): Promise<void> {
+      for (const key of Array.isArray(keys) ? keys : [keys]) values.delete(key);
+    },
+    async list<T = unknown>(options?: FakeListOptions): Promise<Map<string, T>> {
+      const listed = listValues<T>(values, options);
+      listCalls?.push({ ...options, keys: [...listed.keys()] });
+      onList?.(options);
+      return listed;
+    },
+  };
   return {
     storage: {
-      async get<T = unknown>(key: string): Promise<T | undefined> {
-        return structuredClone(values.get(key)) as T | undefined;
-      },
-      async put<T = unknown>(key: string, value: T): Promise<void> {
-        if (putFailure?.(key)) throw new Error('storage unavailable');
-        values.set(key, structuredClone(value));
-      },
-      async delete(keys: string | string[]): Promise<void> {
-        for (const key of Array.isArray(keys) ? keys : [keys]) values.delete(key);
-      },
-      async list<T = unknown>(options?: { prefix?: string }): Promise<Map<string, T>> {
-        const listed = new Map<string, T>();
-        for (const [key, value] of values) {
-          if (!options?.prefix || key.startsWith(options.prefix)) {
-            listed.set(key, structuredClone(value) as T);
-          }
-        }
-        return listed;
-      },
+      ...storage,
+      transaction: async <T>(closure: (txn: typeof storage) => Promise<T>): Promise<T> =>
+        closure(storage),
     },
     waitUntil: vi.fn(),
     getWebSockets: (tag: string) =>
@@ -159,15 +176,26 @@ function fixture(
     metadata?: ReturnType<typeof metadata>;
     checkUtsRevoked?: () => Promise<'live'>;
     putFailure?: (key: string) => boolean;
+    values?: Map<string, unknown>;
+    onList?: (options?: FakeListOptions) => void;
+    onPut?: (key: string, value: unknown) => void;
   } = {}
 ) {
-  const { values } = fakeStorage();
+  const values = overrides.values ?? fakeStorage().values;
+  const listCalls: ListCall[] = [];
   const request = vi.fn(async (): Promise<ControlPlaneControlResult> => ({
     ok: true,
     result: { pty: pty('pty_new') },
   }));
   const terminals = createControlPlaneTerminals({
-    state: fakeState(values, overrides.sockets ?? [], overrides.putFailure),
+    state: fakeState(
+      values,
+      overrides.sockets ?? [],
+      overrides.putFailure,
+      listCalls,
+      overrides.onList,
+      overrides.onPut
+    ),
     sessionId: SESSION_ID,
     getMetadata: () => overrides.metadata ?? metadata(),
     getDirectory: () => DIRECTORY,
@@ -177,7 +205,7 @@ function fixture(
     checkUtsRevoked: overrides.checkUtsRevoked,
     request,
   });
-  return { terminals, values, request };
+  return { terminals, values, request, listCalls };
 }
 
 describe('V2 control-plane terminals projection', () => {
@@ -496,5 +524,179 @@ describe('V2 control-plane terminals projection', () => {
     expect(browser.send).not.toHaveBeenCalled();
     expect(browser.close).toHaveBeenCalledWith(code, expect.any(String));
     expect(checkUtsRevoked).not.toHaveBeenCalled();
+  });
+
+  it('bounds cleanup list work for a large terminal history', async () => {
+    const { terminals, values, request, listCalls } = fixture();
+    const total = 120;
+    for (let index = 0; index < total; index += 1) {
+      const suffix = String(index).padStart(12, '0');
+      const operationId = `00000000-0000-4000-8000-${suffix}`;
+      const ptyId = `pty_hist_${String(index).padStart(3, '0')}`;
+      const ended = {
+        ...record(CURRENT_WRAPPER, ptyId),
+        operationId,
+        state: 'ended' as const,
+      };
+      values.set(`control_terminal:${ptyId}`, ended);
+      values.set(`control_terminal_operation:${operationId}`, {
+        operationId,
+        record: ended,
+        result: { pty: pty(ptyId) },
+      });
+    }
+
+    await expect(
+      terminals.create({ operationId: '99999999-9999-4999-8999-999999999999' })
+    ).resolves.toMatchObject({ success: true });
+    await expect(terminals.resize({ ptyId: 'pty_new', cols: 80, rows: 24 })).resolves.toMatchObject(
+      { success: true }
+    );
+    expect(request).toHaveBeenCalledTimes(2);
+
+    const recordLists = listCalls.filter(call => call.prefix === 'control_terminal:');
+    const operationLists = listCalls.filter(call => call.prefix === 'control_terminal_operation:');
+    expect(recordLists).toHaveLength(2);
+    expect(operationLists).toHaveLength(2);
+    for (const call of [...recordLists, ...operationLists]) {
+      expect(call.limit).toBeDefined();
+      expect(call.keys.length).toBeLessThanOrEqual(call.limit ?? total);
+      expect(call.keys.length).toBeLessThan(total);
+    }
+  });
+
+  it('resumes bounded stale-record cleanup across eviction and revisits earlier keys', async () => {
+    const values = new Map<string, unknown>();
+    for (let index = 0; index < 70; index += 1) {
+      const ptyId = `hist_${String(index).padStart(3, '0')}`;
+      values.set(`control_terminal:${ptyId}`, record('wr_old', ptyId));
+    }
+    values.set('control_terminal:zz_current', record(CURRENT_WRAPPER, 'zz_current'));
+
+    const resize = async () => {
+      const getWrapperId = vi.fn(async () => CURRENT_WRAPPER);
+      const { terminals, request, listCalls } = fixture({ values, getWrapperId });
+      request.mockResolvedValue({ ok: true, result: { pty: pty('zz_current') } });
+      await expect(
+        terminals.resize({ ptyId: 'zz_current', cols: 80, rows: 24 })
+      ).resolves.toMatchObject({ success: true });
+      // The wrapper identity is resolved once per request, not once per stale record.
+      expect(getWrapperId).toHaveBeenCalledTimes(1);
+      const recordLists = listCalls.filter(call => call.prefix === 'control_terminal:');
+      expect(recordLists).toHaveLength(1);
+      expect(recordLists[0]?.limit).toBeDefined();
+      expect(recordLists[0]?.keys.length).toBeLessThanOrEqual(recordLists[0]?.limit ?? 71);
+      expect(recordLists[0]?.keys.length).toBeLessThan(70);
+    };
+
+    await resize();
+    expect(values.get('control_terminal:hist_031')).toMatchObject({ state: 'ended' });
+    expect(values.get('control_terminal:hist_032')).toMatchObject({ state: 'running' });
+    expect(values.get('terminal_cleanup:record_cursor')).toEqual({
+      after: 'control_terminal:hist_031',
+    });
+
+    values.set('control_terminal:aaa_added', record('wr_old', 'aaa_added'));
+    await resize();
+    expect(values.get('control_terminal:hist_063')).toMatchObject({ state: 'ended' });
+    expect(values.get('control_terminal:hist_064')).toMatchObject({ state: 'running' });
+    expect(values.get('control_terminal:aaa_added')).toMatchObject({ state: 'running' });
+    expect(values.get('terminal_cleanup:record_cursor')).toEqual({
+      after: 'control_terminal:hist_063',
+    });
+
+    await resize();
+    expect(values.get('control_terminal:hist_069')).toMatchObject({ state: 'ended' });
+    expect(values.get('terminal_cleanup:record_cursor')).toBeUndefined();
+    expect(values.get('control_terminal:aaa_added')).toMatchObject({ state: 'running' });
+
+    await resize();
+    expect(values.get('control_terminal:aaa_added')).toMatchObject({ state: 'ended' });
+  });
+
+  it('does not end a record that became current after its cleanup page was read', async () => {
+    const operationId = '55555555-5555-4555-8555-555555555555';
+    const staleKey = 'control_terminal:pty_stale';
+    const values = new Map<string, unknown>();
+    const writes: Array<{ key: string; value: unknown }> = [];
+    let replaced = false;
+    const { terminals } = fixture({
+      values,
+      onList: options => {
+        if (options?.prefix !== 'control_terminal:' || replaced) return;
+        replaced = true;
+        values.set(staleKey, {
+          ...record(CURRENT_WRAPPER, 'pty_stale'),
+          operationId,
+          state: 'running',
+        });
+      },
+      onPut: (key, value) => writes.push({ key, value }),
+    });
+    values.set(staleKey, record('wr_old', 'pty_stale'));
+
+    await expect(
+      terminals.create({ operationId: '66666666-6666-4666-8666-666666666666' })
+    ).resolves.toMatchObject({ success: true });
+    expect(replaced).toBe(true);
+    expect(writes.filter(write => write.key === staleKey)).toEqual([]);
+    expect(values.get(staleKey)).toMatchObject({
+      wrapperId: CURRENT_WRAPPER,
+      operationId,
+      state: 'running',
+    });
+  });
+
+  it('keeps live completions and never replays a stale ended completion', async () => {
+    const liveOperationId = '44444444-4444-4444-8444-444444444444';
+    const endedOperationId = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+    const { terminals, values, request } = fixture();
+    const liveRecord = {
+      ...record(CURRENT_WRAPPER, 'pty_live'),
+      operationId: liveOperationId,
+    };
+    values.set('control_terminal:pty_live', liveRecord);
+    values.set(`control_terminal_operation:${liveOperationId}`, {
+      operationId: liveOperationId,
+      record: liveRecord,
+      result: { pty: pty('pty_live') },
+    });
+
+    await expect(terminals.create({ operationId: liveOperationId })).resolves.toMatchObject({
+      success: true,
+      data: { pty: { id: 'pty_live' } },
+    });
+    expect(request).not.toHaveBeenCalled();
+    expect(values.has(`control_terminal_operation:${liveOperationId}`)).toBe(true);
+
+    for (let index = 1; index <= 40; index += 1) {
+      const operationId = `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`;
+      const ptyId = `pty_fill_${index}`;
+      const ended = { ...record(CURRENT_WRAPPER, ptyId), operationId, state: 'ended' as const };
+      values.set(`control_terminal:${ptyId}`, ended);
+      values.set(`control_terminal_operation:${operationId}`, {
+        operationId,
+        record: ended,
+        result: { pty: pty(ptyId) },
+      });
+    }
+    const endedRecord = {
+      ...record(CURRENT_WRAPPER, 'pty_ended'),
+      operationId: endedOperationId,
+      state: 'ended' as const,
+    };
+    values.set('control_terminal:pty_ended', endedRecord);
+    values.set(`control_terminal_operation:${endedOperationId}`, {
+      operationId: endedOperationId,
+      record: endedRecord,
+      result: { pty: pty('pty_ended') },
+    });
+
+    await expect(terminals.create({ operationId: endedOperationId })).resolves.toMatchObject({
+      success: false,
+      errorCode: 'TERMINAL_ACCESS_DENIED',
+    });
+    expect(request).not.toHaveBeenCalled();
+    expect(values.has(`control_terminal_operation:${endedOperationId}`)).toBe(true);
   });
 });

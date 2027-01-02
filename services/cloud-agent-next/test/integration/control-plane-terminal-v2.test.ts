@@ -329,6 +329,95 @@ describe('control-plane terminals on the Session DO (B10)', () => {
     wrapper.close();
   });
 
+  it('bounds terminal cleanup scans over a large ended history', async () => {
+    const { sessionId, sandboxId, sessionStub, wrapper } = await startTerminalSession();
+    type RecordedList = { prefix?: string; limit?: number; keys: string[] };
+    const history = 96;
+    await runInDurableObject(sessionStub, async (instance, state) => {
+      const entries: Record<string, unknown> = {};
+      const directory = `/workspace/${sessionId}`;
+      for (let index = 0; index < history; index += 1) {
+        const operationId = `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`;
+        const ptyId = `pty_hist_${String(index).padStart(3, '0')}`;
+        const ended = {
+          ptyId,
+          ownerId: USER_ID,
+          sessionId,
+          kiloSessionId: 'kilo_session_hist',
+          directory,
+          sandboxId,
+          wrapperId: WRAPPER_ID,
+          organizationId: ORG_ID,
+          operationId,
+          state: 'ended',
+        };
+        entries[`control_terminal:${ptyId}`] = ended;
+        entries[`control_terminal_operation:${operationId}`] = {
+          operationId,
+          record: ended,
+          result: { pty: pty(ptyId, directory) },
+        };
+      }
+      await state.storage.put(entries);
+      const storage = state.storage;
+      const list = storage.list.bind(storage);
+      const calls: RecordedList[] = [];
+      Object.assign(instance, { terminalListCalls: calls });
+      Object.assign(storage, {
+        list: async <T>(options?: DurableObjectListOptions) => {
+          const result = await list<T>(options);
+          if (options?.prefix?.startsWith('control_terminal')) {
+            calls.push({
+              prefix: options.prefix,
+              ...(options.limit === undefined ? {} : { limit: options.limit }),
+              keys: [...result.keys()],
+            });
+          }
+          return result;
+        },
+      });
+    });
+
+    const create = sessionStub.terminalCreate({ operationId: crypto.randomUUID() });
+    const createFrame = await awaitFrame(wrapper, 'terminal.create');
+    wrapper.send({
+      type: 'terminal.result',
+      requestId: createFrame.requestId,
+      ok: true,
+      result: { pty: pty('pty_bounded_1', createFrame.session.directory) },
+    });
+    await expect(create).resolves.toMatchObject({ success: true });
+
+    const close = sessionStub.terminalClose({ ptyId: 'pty_bounded_1' });
+    const closeFrame = await awaitFrame(wrapper, 'terminal.close');
+    wrapper.send({
+      type: 'terminal.result',
+      requestId: closeFrame.requestId,
+      ok: true,
+      result: { success: true },
+    });
+    await expect(close).resolves.toMatchObject({ success: true });
+
+    const calls = await runInDurableObject(
+      sessionStub,
+      instance => (instance as unknown as { terminalListCalls: RecordedList[] }).terminalListCalls
+    );
+    const recordLists = calls.filter(call => call.prefix === 'control_terminal:');
+    const operationLists = calls.filter(call => call.prefix === 'control_terminal_operation:');
+    expect(recordLists).toHaveLength(2);
+    expect(operationLists).toHaveLength(2);
+    for (const call of calls) {
+      expect(call.limit).toBeDefined();
+      expect(call.keys.length).toBeLessThanOrEqual(call.limit ?? history);
+      expect(call.keys.length).toBeLessThan(history);
+    }
+    const ended = await runInDurableObject(sessionStub, (_instance, state) =>
+      state.storage.get<{ state: string }>('control_terminal:pty_hist_000')
+    );
+    expect(ended).toMatchObject({ state: 'ended' });
+    wrapper.close();
+  });
+
   it('replays a terminal create idempotently without a second wrapper frame', async () => {
     const { sessionStub, wrapper } = await startTerminalSession();
     const operationId = crypto.randomUUID();

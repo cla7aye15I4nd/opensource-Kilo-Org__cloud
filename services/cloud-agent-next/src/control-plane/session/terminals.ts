@@ -44,6 +44,10 @@ import type { UtsSocketRevocationChecker } from '../../uts-socket-revocation.js'
 
 const TERMINAL_PREFIX = 'control_terminal:';
 const TERMINAL_OPERATION_PREFIX = 'control_terminal_operation:';
+const TERMINAL_CLEANUP_PREFIX = 'terminal_cleanup:';
+const TERMINAL_RECORD_CURSOR_KEY = `${TERMINAL_CLEANUP_PREFIX}record_cursor`;
+const TERMINAL_OPERATION_CURSOR_KEY = `${TERMINAL_CLEANUP_PREFIX}operation_cursor`;
+const TERMINAL_CLEANUP_PAGE_SIZE = 32;
 const TERMINAL_UNAVAILABLE = TERMINAL_WORKSPACE_NOT_READY_MESSAGE;
 const TERMINAL_SLEEPING = SANDBOX_STATUS_DETAIL_MESSAGES.sandbox_stopped;
 
@@ -57,6 +61,7 @@ const terminalRecordSchema = z
     sandboxId: z.string().min(1),
     wrapperId: terminalWrapperIdSchema,
     organizationId: z.string().min(1).optional(),
+    operationId: z.string().uuid().optional(),
     state: z.enum(['running', 'ended']),
   })
   .strict();
@@ -70,6 +75,9 @@ const completedCreationSchema = z
   .extend(terminalSizeSchema.partial().shape)
   .strict();
 
+const cleanupCursorSchema = z.object({ after: z.string().min(1) }).strict();
+
+type TerminalRecord = z.infer<typeof terminalRecordSchema>;
 type CompletedCreation = z.infer<typeof completedCreationSchema>;
 
 type TerminalCreateResult = OperationResult<{ pty: TerminalPty }>;
@@ -151,6 +159,27 @@ function sameTerminalIdentity(left: SandboxTerminalRecord, right: SandboxTermina
 }
 
 /**
+ * Whether a stored record still denotes the exact creation attempt a caller
+ * observed. New records carry their operation ID so PTY ID reuse cannot make a
+ * stale close or failed-create rollback touch a newer terminal.
+ */
+function sameTerminalAttempt(current: TerminalRecord, observed: SandboxTerminalRecord): boolean {
+  if (!sameTerminalIdentity(current, observed)) return false;
+  const observedOperationId = (observed as TerminalRecord).operationId;
+  if (current.operationId === undefined && observedOperationId === undefined) return true;
+  return current.operationId === observedOperationId;
+}
+
+function completionMatchesRecord(record: TerminalRecord, completed: CompletedCreation): boolean {
+  if (!sameTerminalIdentity(record, completed.record)) return false;
+  if (record.operationId === undefined && completed.record.operationId === undefined) return true;
+  return (
+    record.operationId === completed.operationId &&
+    completed.record.operationId === completed.operationId
+  );
+}
+
+/**
  * The V2 Session DO's terminal projection (plan B10). It owns only the terminal
  * record and creation idempotency and forwards every operation to the Sandbox
  * DO's `terminal` RPC. The sockets themselves are bridged by the shared
@@ -162,7 +191,17 @@ export function createControlPlaneTerminals(deps: ControlPlaneTerminalsDeps) {
     { fingerprint: string; promise: Promise<TerminalCreateResult> }
   >();
 
-  async function readRecord(ptyId: string): Promise<SandboxTerminalRecord | null> {
+  async function withStorageTransaction<T>(
+    callback: (storage: Pick<DurableObjectStorage, 'get' | 'put' | 'delete'>) => Promise<T>
+  ): Promise<T> {
+    const storage = deps.state.storage;
+    if (typeof storage.transaction === 'function') {
+      return storage.transaction(transaction => callback(transaction));
+    }
+    return callback(storage);
+  }
+
+  async function readRecord(ptyId: string): Promise<TerminalRecord | null> {
     if (!terminalPtyIdSchema.safeParse(ptyId).success) return null;
     const raw = await deps.state.storage.get<unknown>(`${TERMINAL_PREFIX}${ptyId}`);
     if (raw === undefined) return null;
@@ -177,24 +216,87 @@ export function createControlPlaneTerminals(deps: ControlPlaneTerminalsDeps) {
     return parsed.success && parsed.data.operationId === operationId ? parsed.data : null;
   }
 
-  async function clearCompleted(ptyId: string): Promise<void> {
-    const rows = await deps.state.storage.list<unknown>({ prefix: TERMINAL_OPERATION_PREFIX });
-    const deletes: string[] = [];
-    for (const [key, raw] of rows) {
-      const operation = completedCreationSchema.safeParse(raw);
-      if (!operation.success || operation.data.record.ptyId === ptyId) deletes.push(key);
+  async function readCleanupCursor(key: string): Promise<string | undefined> {
+    const raw = await deps.state.storage.get<unknown>(key);
+    if (raw === undefined) return undefined;
+    const parsed = cleanupCursorSchema.safeParse(raw);
+    return parsed.success ? parsed.data.after : undefined;
+  }
+
+  async function writeCleanupCursor(key: string, after: string | undefined): Promise<void> {
+    if (after === undefined) {
+      await deps.state.storage.delete(key);
+      return;
     }
-    if (deletes.length > 0) await deps.state.storage.delete(deletes);
+    await deps.state.storage.put(key, { after });
+  }
+
+  /**
+   * Removes one completed creation only when the exact record it points at is
+   * still obsolete. Re-reading both keys inside a transaction prevents deleting
+   * a completion that a concurrent create just attached to a live terminal.
+   */
+  async function cleanupCompletedInStorage(
+    storage: Pick<DurableObjectStorage, 'get' | 'put' | 'delete'>,
+    key: string,
+    operationId?: string
+  ): Promise<void> {
+    const raw = await storage.get<unknown>(key);
+    if (raw === undefined) return;
+    const parsed = completedCreationSchema.safeParse(raw);
+    if (!parsed.success) {
+      await storage.delete(key);
+      return;
+    }
+    const completed = parsed.data;
+    if (operationId !== undefined && completed.operationId !== operationId) {
+      await storage.delete(key);
+      return;
+    }
+    const recordKey = `${TERMINAL_PREFIX}${completed.record.ptyId}`;
+    const recordRaw = await storage.get<unknown>(recordKey);
+    const recordParsed = terminalRecordSchema.safeParse(recordRaw);
+    if (!recordParsed.success || recordParsed.data.ptyId !== completed.record.ptyId) {
+      await storage.delete(key);
+      return;
+    }
+    if (
+      recordParsed.data.state !== 'running' ||
+      !completionMatchesRecord(recordParsed.data, completed)
+    ) {
+      await storage.delete(key);
+    }
+  }
+
+  async function cleanupCompletedKey(key: string, operationId?: string): Promise<void> {
+    await withStorageTransaction(async storage => {
+      await cleanupCompletedInStorage(storage, key, operationId);
+    });
   }
 
   async function markEnded(record: SandboxTerminalRecord): Promise<void> {
-    const current = await readRecord(record.ptyId);
-    if (!current || !sameTerminalIdentity(current, record)) return;
-    await deps.state.storage.put(`${TERMINAL_PREFIX}${current.ptyId}`, {
-      ...current,
-      state: 'ended',
+    let endedOperationId: string | undefined;
+    await withStorageTransaction(async storage => {
+      const recordKey = `${TERMINAL_PREFIX}${record.ptyId}`;
+      const raw = await storage.get<unknown>(recordKey);
+      if (raw === undefined) return;
+      const parsed = terminalRecordSchema.safeParse(raw);
+      if (!parsed.success) return;
+      const current = parsed.data;
+      if (!sameTerminalAttempt(current, record)) return;
+      // An ended observation must never end a record that a later retry reused.
+      if (record.state === 'ended' && current.state === 'running') return;
+      if (current.state === 'running') {
+        await storage.put(recordKey, { ...current, state: 'ended' });
+      }
+      endedOperationId = current.operationId;
     });
-    await clearCompleted(current.ptyId);
+    if (endedOperationId !== undefined) {
+      await cleanupCompletedKey(
+        `${TERMINAL_OPERATION_PREFIX}${endedOperationId}`,
+        endedOperationId
+      );
+    }
   }
 
   async function getTerminal(ptyId: string): Promise<SandboxTerminalLookup> {
@@ -237,9 +339,10 @@ export function createControlPlaneTerminals(deps: ControlPlaneTerminalsDeps) {
     if (!terminalWrapperIdSchema.safeParse(wrapperId).success) {
       return denied('the running wrapper does not support terminals');
     }
-    // A replaced wrapper's running records are unreachable; settle them now so
-    // they (and their creation completions) do not linger forever.
+    // Settle a bounded page of stale records and obsolete completions on every
+    // terminal RPC. Cursors make the work resumable without unbounded scans.
     await endStaleRecords(wrapperId);
+    await cleanupCompletedCreations();
     return {
       success: true,
       data: {
@@ -251,7 +354,11 @@ export function createControlPlaneTerminals(deps: ControlPlaneTerminalsDeps) {
     };
   }
 
-  function makeRecord(context: ReadyTerminalContext, ptyId: string): SandboxTerminalRecord {
+  function makeRecord(
+    context: ReadyTerminalContext,
+    ptyId: string,
+    operationId?: string
+  ): TerminalRecord {
     return {
       ptyId,
       ownerId: context.metadata.identity.userId,
@@ -263,6 +370,7 @@ export function createControlPlaneTerminals(deps: ControlPlaneTerminalsDeps) {
       ...(context.metadata.identity.orgId
         ? { organizationId: context.metadata.identity.orgId }
         : {}),
+      ...(operationId === undefined ? {} : { operationId }),
       state: 'running',
     };
   }
@@ -323,15 +431,74 @@ export function createControlPlaneTerminals(deps: ControlPlaneTerminalsDeps) {
     }
   }
 
-  /** Ends running records for a replaced wrapper and clears their completions. */
+  /**
+   * Advances one bounded page of legacy record cleanup. Running records left
+   * behind by a replaced wrapper are marked ended; ended records stay readable.
+   * The cursor is persisted so progress resumes after Durable Object eviction
+   * and wraps back to the start so keys inserted before it are revisited.
+   */
   async function endStaleRecords(currentWrapperId: string): Promise<void> {
-    const rows = await deps.state.storage.list<unknown>({ prefix: TERMINAL_PREFIX });
+    const cursor = await readCleanupCursor(TERMINAL_RECORD_CURSOR_KEY);
+    const rows = await deps.state.storage.list<unknown>({
+      prefix: TERMINAL_PREFIX,
+      ...(cursor === undefined ? {} : { startAfter: cursor }),
+      limit: TERMINAL_CLEANUP_PAGE_SIZE,
+    });
     for (const [key, raw] of rows) {
       const parsed = terminalRecordSchema.safeParse(raw);
       if (!parsed.success || parsed.data.state !== 'running') continue;
       if (parsed.data.wrapperId === currentWrapperId) continue;
-      await deps.state.storage.put(key, { ...parsed.data, state: 'ended' });
-      await clearCompleted(parsed.data.ptyId);
+      const observed = parsed.data;
+      await withStorageTransaction(async storage => {
+        const rawCurrent = await storage.get<unknown>(key);
+        const current = terminalRecordSchema.safeParse(rawCurrent);
+        if (!current.success) return;
+        if (current.data.state !== 'running') return;
+        if (!sameTerminalAttempt(current.data, observed)) return;
+        await storage.put(key, { ...current.data, state: 'ended' });
+      });
+    }
+    const keys = [...rows.keys()];
+    const lastKey = keys.at(-1);
+    if (rows.size === TERMINAL_CLEANUP_PAGE_SIZE && lastKey !== undefined) {
+      if (lastKey !== cursor) {
+        await writeCleanupCursor(TERMINAL_RECORD_CURSOR_KEY, lastKey);
+      }
+    } else if (cursor !== undefined) {
+      await writeCleanupCursor(TERMINAL_RECORD_CURSOR_KEY, undefined);
+    }
+  }
+
+  /**
+   * Advances one bounded page of obsolete creation completions. A completion
+   * stays while its exact terminal record is still running for that operation.
+   */
+  async function cleanupCompletedCreations(): Promise<void> {
+    const cursor = await readCleanupCursor(TERMINAL_OPERATION_CURSOR_KEY);
+    const rows = await deps.state.storage.list<unknown>({
+      prefix: TERMINAL_OPERATION_PREFIX,
+      ...(cursor === undefined ? {} : { startAfter: cursor }),
+      limit: TERMINAL_CLEANUP_PAGE_SIZE,
+    });
+    const keys = [...rows.keys()];
+    if (keys.length > 0) {
+      await withStorageTransaction(async storage => {
+        for (const key of keys) {
+          await cleanupCompletedInStorage(
+            storage,
+            key,
+            key.slice(TERMINAL_OPERATION_PREFIX.length)
+          );
+        }
+      });
+    }
+    const lastKey = keys.at(-1);
+    if (rows.size === TERMINAL_CLEANUP_PAGE_SIZE && lastKey !== undefined) {
+      if (lastKey !== cursor) {
+        await writeCleanupCursor(TERMINAL_OPERATION_CURSOR_KEY, lastKey);
+      }
+    } else if (cursor !== undefined) {
+      await writeCleanupCursor(TERMINAL_OPERATION_CURSOR_KEY, undefined);
     }
   }
 
@@ -368,15 +535,17 @@ export function createControlPlaneTerminals(deps: ControlPlaneTerminalsDeps) {
 
     const completed = await readCompleted(parsed.data.operationId);
     if (completed) {
-      const expected = makeRecord(context, completed.result.pty.id);
+      const expected = makeRecord(context, completed.result.pty.id, completed.operationId);
       const stored = await readRecord(completed.result.pty.id);
       if (
         !sameTerminalIdentity(completed.record, expected) ||
+        (completed.record.operationId !== undefined &&
+          completed.record.operationId !== completed.operationId) ||
         completed.cols !== parsed.data.cols ||
         completed.rows !== parsed.data.rows ||
         !stored ||
         stored.state !== 'running' ||
-        !sameTerminalIdentity(stored, expected)
+        !completionMatchesRecord(stored, completed)
       ) {
         return denied('terminal creation operation conflicts with its existing identity');
       }
@@ -439,9 +608,17 @@ export function createControlPlaneTerminals(deps: ControlPlaneTerminalsDeps) {
       await closeWrapperTerminal(context, pty.id);
       return unavailable();
     }
-    const record = makeRecord(context, pty.id);
+    const record = makeRecord(context, pty.id, payload.operationId);
     const existing = await readRecord(pty.id);
     if (existing && !sameTerminalIdentity(existing, record)) {
+      await closeWrapperTerminal(context, pty.id);
+      return denied('the wrapper returned a terminal owned by another session');
+    }
+    if (
+      existing?.state === 'running' &&
+      existing.operationId !== undefined &&
+      existing.operationId !== payload.operationId
+    ) {
       await closeWrapperTerminal(context, pty.id);
       return denied('the wrapper returned a terminal owned by another session');
     }
@@ -460,10 +637,29 @@ export function createControlPlaneTerminals(deps: ControlPlaneTerminalsDeps) {
       );
     } catch (error) {
       // The shell is closed below, so no record may stay `running`. A record this
-      // attempt wrote is dropped; one that already existed is marked ended.
+      // attempt wrote is dropped or ended; a newer concurrent attempt is untouched.
       await closeWrapperTerminal(context, pty.id);
-      if (existing !== null) await markEnded(existing).catch(() => undefined);
-      else await deleteCreationKeys([`${TERMINAL_PREFIX}${pty.id}`]);
+      await withStorageTransaction(async storage => {
+        const recordKey = `${TERMINAL_PREFIX}${pty.id}`;
+        const raw = await storage.get<unknown>(recordKey);
+        if (raw === undefined) return;
+        const parsed = terminalRecordSchema.safeParse(raw);
+        if (!parsed.success) {
+          if (existing === null) await storage.delete(recordKey);
+          return;
+        }
+        const current = parsed.data;
+        const ours = sameTerminalAttempt(current, record);
+        const previous = existing !== null && sameTerminalAttempt(current, existing);
+        if (!ours && !previous) return;
+        if (existing === null) {
+          if (ours) await storage.delete(recordKey);
+          return;
+        }
+        if (current.state === 'running' || ours) {
+          await storage.put(recordKey, { ...current, state: 'ended' });
+        }
+      }).catch(() => undefined);
       await deleteCreationKeys([`${TERMINAL_OPERATION_PREFIX}${payload.operationId}`]);
       return thrownFailure(error);
     }
