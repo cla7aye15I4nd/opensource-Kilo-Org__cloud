@@ -42,15 +42,28 @@ export function launchRepoFullName(metadata: SessionMetadata): string | undefine
   return hostedRepositoryFullName(repository);
 }
 
+/**
+ * The repository an observation targets. A wrapper that omits the repository
+ * reported the launch repository, so both launch detection and root matching
+ * resolve through this one identity.
+ */
+export function observedTargetRepoFullName(
+  metadata: SessionMetadata,
+  observation: ObservedBranch
+): string | undefined {
+  return observation.repoFullName ?? launchRepoFullName(metadata);
+}
+
 /** Whether the observation belongs to the launch repository. */
 export function isLaunchObservation(
   metadata: SessionMetadata,
   observation: ObservedBranch
 ): boolean {
-  if (observation.repoFullName === undefined) return true;
   const launch = launchRepoFullName(metadata);
   if (launch === undefined) return true;
-  return observation.repoFullName.toLowerCase() === launch.toLowerCase();
+  const target = observedTargetRepoFullName(metadata, observation);
+  if (target === undefined) return true;
+  return target.toLowerCase() === launch.toLowerCase();
 }
 
 /**
@@ -62,20 +75,23 @@ export function isLaunchObservation(
 export function nextRegistrationSpecForObservedBranch(
   spec: ControlPlaneRouteSpec,
   observation: ObservedBranch,
-  launch: boolean
+  metadata: SessionMetadata
 ): ControlPlaneRouteSpec {
   if (spec.roots !== undefined) {
-    const observed = observation.repoFullName?.toLowerCase();
-    return {
-      ...spec,
-      roots: spec.roots.map(root =>
-        root.repoFullName.toLowerCase() === observed
-          ? { ...root, branch: observation.branch, branchMode: 'observed' as const }
-          : root
-      ),
-    };
+    const observed = observedTargetRepoFullName(metadata, observation)?.toLowerCase();
+    if (observed === undefined) return spec;
+    let changed = false;
+    const roots = spec.roots.map(root => {
+      if (root.repoFullName.toLowerCase() !== observed) return root;
+      if (root.branch === observation.branch && root.branchMode === 'observed') return root;
+      changed = true;
+      return { ...root, branch: observation.branch, branchMode: 'observed' as const };
+    });
+    return changed ? { ...spec, roots } : spec;
   }
-  return launch ? { ...spec, branch: observation.branch, branchMode: 'observed' } : spec;
+  return isLaunchObservation(metadata, observation)
+    ? { ...spec, branch: observation.branch, branchMode: 'observed' }
+    : spec;
 }
 
 /**

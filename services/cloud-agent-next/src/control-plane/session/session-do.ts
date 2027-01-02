@@ -489,8 +489,10 @@ import { getPgDb } from '../../db/pg.js';
 import { createMessageCallbacks, lastSeenBranch, type MessageCallbacks } from './callbacks.js';
 import {
   isLaunchObservation,
+  launchRepoFullName,
   nextRegistrationSpecForConfiguredBranch,
   nextRegistrationSpecForObservedBranch,
+  observedTargetRepoFullName,
   shouldAdoptObservedBranch,
   type ObservedBranch,
 } from './observed-branch.js';
@@ -5669,9 +5671,14 @@ export class SandboxSessionV2 extends DurableObject<Env> {
   private async adoptObservedBranch(observation: ObservedBranch): Promise<string | undefined> {
     const metadata = this.metadata;
     if (metadata === null || !shouldAdoptObservedBranch(metadata)) return undefined;
-    const launch = isLaunchObservation(metadata, observation);
-    if (!launch) {
-      await this.updateRegistrationBranch(observation, false, false);
+    if (!isLaunchObservation(metadata, observation)) {
+      const registration = this.registration;
+      if (registration === null) return undefined;
+      const spec = nextRegistrationSpecForObservedBranch(registration.spec, observation, metadata);
+      if (spec === registration.spec) return undefined;
+      const updated = { ...registration, spec };
+      await this.ctx.storage.put(REGISTRATION_KEY, updated);
+      this.registration = updated;
       return undefined;
     }
     const configured = metadata.workspace?.branchName ?? metadata.workspace?.generatedBranchName;
@@ -5693,35 +5700,39 @@ export class SandboxSessionV2 extends DurableObject<Env> {
         .warn('Observed branch produced invalid session metadata');
       return undefined;
     }
-    await this.ctx.storage.put(SESSION_METADATA_KEY, serializeSessionMetadata(validated.data));
-    this.metadata = validated.data;
-    await this.updateRegistrationBranch(observation, true, clearing);
-    return observation.branch;
-  }
-
-  /**
-   * Points the stored registration spec at the observed branch for a re-prepare,
-   * or back at the configured branch after a switch back. Only the launch root
-   * changes, so an environment that lists the launch repository second keeps
-   * every other checkout as it was.
-   */
-  private async updateRegistrationBranch(
-    observation: ObservedBranch,
-    launch: boolean,
-    clearing: boolean
-  ): Promise<void> {
+    const nextMetadata = validated.data;
     const registration = this.registration;
-    if (registration === null) return;
-    const metadata = this.metadata;
-    const spec = clearing
-      ? metadata === null
-        ? registration.spec
-        : nextRegistrationSpecForConfiguredBranch(registration.spec, metadata)
-      : nextRegistrationSpecForObservedBranch(registration.spec, observation, launch);
-    if (spec === registration.spec) return;
-    const updated = { ...registration, spec };
-    await this.ctx.storage.put(REGISTRATION_KEY, updated);
-    this.registration = updated;
+    if (registration?.spec.roots !== undefined) {
+      const target = clearing
+        ? launchRepoFullName(nextMetadata)
+        : observedTargetRepoFullName(nextMetadata, observation);
+      if (
+        target === undefined ||
+        !registration.spec.roots.some(
+          root => root.repoFullName.toLowerCase() === target.toLowerCase()
+        )
+      ) {
+        return undefined;
+      }
+    }
+    const spec =
+      registration === null
+        ? null
+        : clearing
+          ? nextRegistrationSpecForConfiguredBranch(registration.spec, nextMetadata)
+          : nextRegistrationSpecForObservedBranch(registration.spec, observation, nextMetadata);
+    const nextRegistration =
+      registration === null || spec === null || spec === registration.spec
+        ? null
+        : { ...registration, spec };
+    const writes: Record<string, unknown> = {
+      [SESSION_METADATA_KEY]: serializeSessionMetadata(nextMetadata),
+    };
+    if (nextRegistration !== null) writes[REGISTRATION_KEY] = nextRegistration;
+    await this.ctx.storage.put(writes);
+    this.metadata = nextMetadata;
+    if (nextRegistration !== null) this.registration = nextRegistration;
+    return observation.branch;
   }
 
   /**

@@ -13,6 +13,7 @@ import {
 import { controlPlaneMessages, events } from '../../src/control-plane/session/sqlite-schema.js';
 import { logger } from '../../src/logger.js';
 import {
+  CurrentSessionMetadataSchema,
   parseSessionMetadata,
   CLOUDFLARE_RUNTIME_RETIRED_MESSAGE,
   VERCEL_RUNTIME_RETIRED_MESSAGE,
@@ -369,6 +370,186 @@ describe('SandboxSessionV2 message flow (fake sandbox peer)', () => {
     expect(metadata?.workspace?.observedBranchName).toBe('feature/switched');
     // The admission branch stays the only input to the main/master guard.
     expect(metadata?.repository?.upstreamBranch).toBeUndefined();
+  });
+
+  it('adopts a missing-repository launch observation on a roots route', async () => {
+    const { sessionId, stub } = await setup();
+    await runInDurableObject(stub, async (instance, state) => {
+      const current = (
+        instance as unknown as {
+          registration: {
+            spec: {
+              kiloSessionId: string;
+              directory: string;
+            } & Record<string, unknown>;
+          };
+        }
+      ).registration;
+      const metadata = CurrentSessionMetadataSchema.parse({
+        metadataSchemaVersion: 2,
+        identity: { sessionId, userId: SESSION_OWNER_ID, orgId: 'org_123' },
+        auth: { kiloSessionId: current.spec.kiloSessionId },
+        agent: { mode: 'code', model: 'kilo/fake-deterministic' },
+        repository: { type: 'github', repo: 'acme/widgets' },
+        environment: {
+          environmentId: '33333333-3333-4333-8333-333333333333',
+          owner: { type: 'user', id: SESSION_OWNER_ID },
+          configurationRevision: 1,
+          repositories: [
+            {
+              identity: { platform: 'github', repoFullName: 'acme/other' },
+              repoFullName: 'acme/other',
+              leaf: 'other',
+            },
+            {
+              identity: { platform: 'github', repoFullName: 'acme/widgets' },
+              repoFullName: 'acme/widgets',
+              leaf: 'widgets',
+              branch: 'kilo/generated',
+            },
+          ],
+        },
+        workspace: { branchName: 'kilo/generated' },
+        lifecycle: { version: 1, timestamp: 1 },
+      });
+      const nextRegistration = {
+        ...current,
+        spec: {
+          ...current.spec,
+          branch: 'main',
+          branchMode: 'working',
+          roots: [
+            {
+              directory: `${current.spec.directory}/other`,
+              repoFullName: 'acme/other',
+              git: { url: 'https://github.com/acme/other.git', platform: 'github' },
+              branch: 'feature/other',
+            },
+            {
+              directory: current.spec.directory,
+              repoFullName: 'acme/widgets',
+              git: { url: 'https://github.com/acme/widgets.git', platform: 'github' },
+              branch: 'main',
+              branchMode: 'working',
+            },
+          ],
+        },
+      };
+      await state.storage.put('session_metadata', metadata);
+      await state.storage.put('control_plane_session', nextRegistration);
+      Object.assign(instance, { metadata, registration: nextRegistration });
+    });
+
+    await stub.onOutcome(
+      { sessionId, status: 'completed', lastMessageId: 'm1' },
+      { branch: 'feature/switched' }
+    );
+
+    expect((await stub.getMetadata())?.workspace?.observedBranchName).toBe('feature/switched');
+    const roots = await runInDurableObject(
+      stub,
+      instance =>
+        (
+          instance as unknown as {
+            registration: {
+              spec: {
+                roots?: Array<{ repoFullName: string; branch?: string; branchMode?: string }>;
+              };
+            };
+          }
+        ).registration.spec.roots
+    );
+    expect(roots?.[0]).toMatchObject({ branch: 'feature/other' });
+    expect(roots?.[1]).toMatchObject({ branch: 'feature/switched', branchMode: 'observed' });
+  });
+
+  it('does not adopt a missing-repository launch observation when no root matches', async () => {
+    const { sessionId, stub } = await setup();
+    await runInDurableObject(stub, async (instance, state) => {
+      const current = (
+        instance as unknown as {
+          registration: {
+            spec: {
+              kiloSessionId: string;
+              directory: string;
+            } & Record<string, unknown>;
+          };
+        }
+      ).registration;
+      const metadata = CurrentSessionMetadataSchema.parse({
+        metadataSchemaVersion: 2,
+        identity: { sessionId, userId: SESSION_OWNER_ID, orgId: 'org_123' },
+        auth: { kiloSessionId: current.spec.kiloSessionId },
+        agent: { mode: 'code', model: 'kilo/fake-deterministic' },
+        repository: { type: 'github', repo: 'acme/widgets' },
+        environment: {
+          environmentId: '33333333-3333-4333-8333-333333333333',
+          owner: { type: 'user', id: SESSION_OWNER_ID },
+          configurationRevision: 1,
+          repositories: [
+            {
+              identity: { platform: 'github', repoFullName: 'acme/other' },
+              repoFullName: 'acme/other',
+              leaf: 'other',
+            },
+            {
+              identity: { platform: 'github', repoFullName: 'acme/widgets' },
+              repoFullName: 'acme/widgets',
+              leaf: 'widgets',
+              branch: 'kilo/generated',
+            },
+          ],
+        },
+        workspace: { branchName: 'kilo/generated' },
+        lifecycle: { version: 1, timestamp: 1 },
+      });
+      const nextRegistration = {
+        ...current,
+        spec: {
+          ...current.spec,
+          branch: 'main',
+          branchMode: 'working',
+          roots: [
+            {
+              directory: `${current.spec.directory}/other`,
+              repoFullName: 'acme/other',
+              git: { url: 'https://github.com/acme/other.git', platform: 'github' },
+              branch: 'feature/other',
+            },
+          ],
+        },
+      };
+      await state.storage.put('session_metadata', metadata);
+      await state.storage.put('control_plane_session', nextRegistration);
+      Object.assign(instance, { metadata, registration: nextRegistration });
+    });
+
+    await stub.onOutcome(
+      { sessionId, status: 'completed', lastMessageId: 'm1' },
+      { branch: 'feature/switched' }
+    );
+
+    expect((await stub.getMetadata())?.workspace?.observedBranchName).toBeUndefined();
+    const roots = await runInDurableObject(
+      stub,
+      instance =>
+        (
+          instance as unknown as {
+            registration: {
+              spec: {
+                roots?: Array<{ repoFullName: string; branch?: string; branchMode?: string }>;
+              };
+            };
+          }
+        ).registration.spec.roots
+    );
+    expect(roots).toEqual([
+      expect.objectContaining({
+        repoFullName: 'acme/other',
+        branch: 'feature/other',
+      }),
+    ]);
+    expect(roots?.[0]).not.toHaveProperty('branchMode');
   });
 
   it('clears the observation when the agent switches back to the configured branch', async () => {
