@@ -977,7 +977,7 @@ process.stdout.write(JSON.stringify(doc));
   }
 });
 
-test('scoped apps/mobile/src pull request emits four related mobile test shards with fs guards', () => {
+test(`scoped apps/mobile/src pull request emits ${MOBILE_RELATED_SHARD_COUNT} related mobile test shards with fs guards`, () => {
   const { dir, base, git } = resetFixture();
   const files = [
     'apps/mobile/src/components/agents/session-list.test.tsx',
@@ -1032,7 +1032,11 @@ test('scoped apps/mobile/src pull request emits four related mobile test shards 
       'pull_request does not fan out full mobile shards'
     );
     const tasks = plan.tasks.filter(task => task.input.kind === 'mobile-test-shard');
-    assert.equal(tasks.length, MOBILE_RELATED_SHARD_COUNT, 'pull_request schedules four shards');
+    assert.equal(
+      tasks.length,
+      MOBILE_RELATED_SHARD_COUNT,
+      `pull_request schedules ${MOBILE_RELATED_SHARD_COUNT} shards`
+    );
     for (const task of tasks) {
       assert.equal(task.input.mode, 'related');
       assert.equal(task.input.total, MOBILE_RELATED_SHARD_COUNT);

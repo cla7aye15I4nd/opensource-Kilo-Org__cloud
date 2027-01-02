@@ -20,6 +20,7 @@ import { Writable } from 'node:stream';
 import test, { after, before } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { MOBILE_RELATED_SHARD_COUNT } from './full-inventory.mjs';
 import { buildNativePlan } from './kwf-plan.mjs';
 import { MAX_RELATED_WEB_FILES } from './match-path-filters.mjs';
 import {
@@ -592,7 +593,7 @@ test('related mobile-test-shard runs vitest related with assert:all on shard 1',
   ];
   const makeTask = shard => ({
     version: 1,
-    taskKey: `kilo-app-ci/mobile/mobile-test-related-${shard}/4`,
+    taskKey: `kilo-app-ci/mobile/mobile-test-related-${shard}/${MOBILE_RELATED_SHARD_COUNT}`,
     suite: 'kilo-app-ci',
     profile: 'normal',
     input: {
@@ -604,7 +605,7 @@ test('related mobile-test-shard runs vitest related with assert:all on shard 1',
       ],
       guardFiles,
       shard,
-      total: 4,
+      total: MOBILE_RELATED_SHARD_COUNT,
     },
   });
   const options = { cwd: '/workspace/repo', runnerTemp: '/tmp' };
@@ -643,7 +644,7 @@ test('related mobile-test-shard runs vitest related with assert:all on shard 1',
     '/workspace/repo/apps/mobile/src/components/agents/session-list.tsx',
     ...guardFiles.map(file => `/workspace/repo/${file}`),
     '--passWithNoTests',
-    '--shard=1/4',
+    `--shard=1/${MOBILE_RELATED_SHARD_COUNT}`,
   ]);
   assert.equal(first.steps.at(-1).env.BLACKSMITH_TEST_SELECTION, '0');
   assert.equal(first.steps.at(-1).env.VITEST_MAX_WORKERS, '4');
@@ -652,7 +653,7 @@ test('related mobile-test-shard runs vitest related with assert:all on shard 1',
     !second.steps.some(step => step.args.includes('assert:all')),
     'shards other than 1 skip assert:all'
   );
-  assert.ok(second.steps.at(-1).args.includes('--shard=2/4'));
+  assert.ok(second.steps.at(-1).args.includes(`--shard=2/${MOBILE_RELATED_SHARD_COUNT}`));
 });
 
 test('related mobile-test-shard fails closed when fallback guard discovery cannot run', () => {
@@ -663,7 +664,7 @@ test('related mobile-test-shard fails closed when fallback guard discovery canno
         resolveTaskCommand(
           {
             version: 1,
-            taskKey: 'kilo-app-ci/mobile/mobile-test-related-1/4',
+            taskKey: `kilo-app-ci/mobile/mobile-test-related-1/${MOBILE_RELATED_SHARD_COUNT}`,
             suite: 'kilo-app-ci',
             profile: 'normal',
             input: {
@@ -671,7 +672,7 @@ test('related mobile-test-shard fails closed when fallback guard discovery canno
               mode: 'related',
               files: ['apps/mobile/src/components/agents/session-list.tsx'],
               shard: 1,
-              total: 4,
+              total: MOBILE_RELATED_SHARD_COUNT,
             },
           },
           { cwd: workDir, runnerTemp: '/tmp' }
@@ -733,7 +734,13 @@ test('resolveTaskCommand rejects unknown kinds, shell strings and invalid shard 
   rejects({ kind: 'mobile-test-shard', shard: 25, total: 24 }, /out of range/);
   rejects({ kind: 'mobile-test-shard', shard: 1, total: 23 }, /total must be 24/);
   rejects(
-    { kind: 'mobile-test-shard', mode: 'related', files: ['../etc/passwd'], shard: 1, total: 4 },
+    {
+      kind: 'mobile-test-shard',
+      mode: 'related',
+      files: ['../etc/passwd'],
+      shard: 1,
+      total: MOBILE_RELATED_SHARD_COUNT,
+    },
     /safe relative path/
   );
   rejects(
@@ -742,7 +749,7 @@ test('resolveTaskCommand rejects unknown kinds, shell strings and invalid shard 
       mode: 'related',
       files: ['packages/trpc/src/index.ts'],
       shard: 1,
-      total: 4,
+      total: MOBILE_RELATED_SHARD_COUNT,
     },
     /under apps\/mobile\/src\//
   );
@@ -754,10 +761,16 @@ test('resolveTaskCommand rejects unknown kinds, shell strings and invalid shard 
       shard: 1,
       total: 24,
     },
-    /total must be 4/
+    new RegExp(`total must be ${MOBILE_RELATED_SHARD_COUNT}`)
   );
   rejects(
-    { kind: 'mobile-test-shard', mode: 'related', files: [], shard: 1, total: 4 },
+    {
+      kind: 'mobile-test-shard',
+      mode: 'related',
+      files: [],
+      shard: 1,
+      total: MOBILE_RELATED_SHARD_COUNT,
+    },
     /needs 1\.\.20 files/
   );
   rejects(
@@ -766,7 +779,7 @@ test('resolveTaskCommand rejects unknown kinds, shell strings and invalid shard 
       mode: 'related',
       files: Array.from({ length: 21 }, (_, index) => `apps/mobile/src/file-${index}.ts`),
       shard: 1,
-      total: 4,
+      total: MOBILE_RELATED_SHARD_COUNT,
     },
     /needs 1\.\.20 files/
   );
@@ -797,7 +810,7 @@ test('resolveTaskCommand rejects unknown kinds, shell strings and invalid shard 
       files: ['apps/mobile/src/components/a.tsx'],
       guardFiles: ['../etc/passwd'],
       shard: 1,
-      total: 4,
+      total: MOBILE_RELATED_SHARD_COUNT,
     },
     /safe relative path/
   );
@@ -808,7 +821,7 @@ test('resolveTaskCommand rejects unknown kinds, shell strings and invalid shard 
       files: ['apps/mobile/src/components/a.tsx'],
       guardFiles: ['apps/mobile/package.json'],
       shard: 1,
-      total: 4,
+      total: MOBILE_RELATED_SHARD_COUNT,
     },
     /must be mobile test files/
   );

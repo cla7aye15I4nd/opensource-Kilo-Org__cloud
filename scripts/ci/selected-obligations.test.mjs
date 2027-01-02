@@ -15,6 +15,7 @@ import { dirname, join, resolve } from 'node:path';
 import test, { after, before } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { MOBILE_RELATED_SHARD_COUNT } from './full-inventory.mjs';
 import { evaluateFilters, matchesFilterPattern } from './match-path-filters.mjs';
 import {
   buildSelectedObligations,
@@ -3126,7 +3127,7 @@ test('union keeps full mobile shards and removes related mobile shards', () => {
   );
   assert.equal(
     rowsByFamily(relatedFirst, 'mobile').filter(id => id.includes('-related-')).length,
-    4
+    MOBILE_RELATED_SHARD_COUNT
   );
   const fullAfterRelated = buildSelectedObligations(
     baseInput({
