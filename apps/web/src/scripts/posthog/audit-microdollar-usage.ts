@@ -57,6 +57,7 @@ async function fetchWithAuth(url: string, options?: RequestInit): Promise<Respon
       'Content-Type': 'application/json',
       ...options?.headers,
     },
+    redirect: 'error',
   });
 
   if (!response.ok) {
