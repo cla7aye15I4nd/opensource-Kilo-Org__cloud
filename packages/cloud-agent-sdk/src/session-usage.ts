@@ -361,9 +361,12 @@ function createZeroSummary(): SessionUsageSummary {
 /**
  * Single source of truth for per-model session cost, step counts, and token
  * totals. Each assistant step-finish part is attributed to its routed model
- * (falling back to the message info); messages without step-finish parts use a
- * single info-level step, except stepless `task` wrappers whose folded subagent
- * cost is excluded to avoid double-counting.
+ * (falling back to the message info). When step-finish parts exist but none has
+ * a valid cost, the info-level cost is applied as a fallback to the first
+ * step-finish model, except for non-Kilo2 messages containing a `task` tool
+ * part, whose folded subagent cost is excluded. Messages without step-finish
+ * parts use a single info-level step, with the same exclusion (cost zeroed) for
+ * non-Kilo2 `task` wrappers to avoid double-counting folded subagent cost.
  *
  * Contributions are cached per message identity and validated by the message
  * info fields plus the parts array reference, length, and element identities.

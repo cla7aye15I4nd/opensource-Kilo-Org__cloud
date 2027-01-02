@@ -33,10 +33,12 @@ export type RemoteCommandParseResult =
  *
  * `commands` is always present: it carries the last known valid catalog so
  * consumers can render suggestions without tracking the cache separately.
- * Successful discovery replaces it with the new catalog; transient same-owner
- * failures, loading, and idle states keep the prior valid commands. Owner
- * replacement/disconnect and malformed/oversized/upgrade-required failures
- * clear it to `[]`.
+ * Successful discovery replaces it with the new catalog; loading,
+ * skipped/superseded refreshes, and transitions from no owner keep the prior
+ * valid commands (cleared on owner replacement/disconnect), transient
+ * same-owner failures retain it, and legacy `unknown command` responses clear
+ * it to `[]` on `refresh: 'idle'`. Malformed responses, oversized catalogs
+ * (`CATALOG_TOO_LARGE`), and `CLI_UPGRADE_REQUIRED` clear it to `[]`.
  *
  * `canExitSession` mirrors the CLI-advertised flag from the latest valid
  * catalog: `true` when the connected CLI supports the `exit_cli`
@@ -45,10 +47,12 @@ export type RemoteCommandParseResult =
  * `state.canExitSession === true`; anything else fails closed against the
  * non-retryable upgrade message.
  *
- * `refresh: 'error'` indicates a transient failure that retained the prior
- * catalog; `refresh: 'upgrade-required'` indicates a relay-reported
- * `CLI_UPGRADE_REQUIRED` that requires the user to upgrade the CLI; the
- * `message` field carries the actionable copy in both cases.
+ * `refresh: 'error'` may either retain the prior catalog (transient same-owner
+ * failure) or clear it to `[]` (malformed catalog payload or relay
+ * `CATALOG_TOO_LARGE`); `refresh: 'upgrade-required'` indicates a relay-reported
+ * `CLI_UPGRADE_REQUIRED` that cleared the catalog and requires the user to
+ * upgrade the CLI; the `message` field carries the actionable copy in both
+ * cases.
  */
 export type RemoteCommandState = {
   ownerConnectionId: string | null;

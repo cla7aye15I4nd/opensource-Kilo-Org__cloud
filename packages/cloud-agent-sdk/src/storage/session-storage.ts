@@ -185,8 +185,9 @@ function createSessionStorage(options: SessionStorageOptions = {}): SessionStora
   /**
    * Apply and consume the buffered chunks for one message without publishing.
    * Used by `getParts` so a direct reader sees the deltas already received
-   * (the chat processor's empty-text guard) even though the publication — and
-   * its revision bump / subscriber notify — is still coalesced to the frame.
+   * even though the publication — and its revision bump / subscriber notify —
+   * is still coalesced to the frame. `getPart` (used by the chat processor's
+   * empty-text guard) reads pending chunks lazily without draining them.
    */
   function applyPendingTextDeltas(messageId: string): boolean {
     const byPart = pendingTextDeltas.get(messageId);
