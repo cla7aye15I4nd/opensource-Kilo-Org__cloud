@@ -117,6 +117,12 @@ function logWebhookEventOutcome(
   log(JSON.stringify({ event, ...fields }));
 }
 
+/** Whether an R2 upload was aborted by its timeout signal or an abort signal. */
+function isUploadAbortError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('name' in error)) return false;
+  return error.name === 'AbortError' || error.name === 'TimeoutError';
+}
+
 /**
  * Uploads the payload and headers to R2 after the response, so the upload
  * adds no latency or failure to the webhook. When the bucket's access key is
@@ -135,7 +141,14 @@ function scheduleWebhookEventObjectUpload(
       stage,
       eventId: event.id,
       platform,
-      errorType: error instanceof Error ? error.name : 'unknown',
+      // DOMException is not an Error in every runtime, so read name structurally.
+      errorType:
+        typeof error === 'object' &&
+        error !== null &&
+        'name' in error &&
+        typeof error.name === 'string'
+          ? error.name
+          : 'unknown',
       ...(error instanceof S3ServiceException
         ? {
             httpStatusCode: error.$metadata.httpStatusCode,
@@ -165,14 +178,16 @@ function scheduleWebhookEventObjectUpload(
           durationMs: Math.round(performance.now() - startedAt),
         });
       } catch (error) {
-        if (!(error instanceof WebhookEventsCredentialsNotConfiguredError)) {
+        const credentialsNotConfigured =
+          error instanceof WebhookEventsCredentialsNotConfiguredError;
+        if (!credentialsNotConfigured) {
           report('upload', error);
-          return;
+          if (!isUploadAbortError(error)) return;
         }
         try {
           if (await storeWebhookEventBodyInTable(event, body)) {
             logWebhookEventOutcome(warnExceptInTest, 'webhook_event_body_stored_in_table', {
-              reason: 'credentials_not_configured',
+              reason: credentialsNotConfigured ? 'credentials_not_configured' : 'upload_aborted',
               eventId: event.id,
               platform,
             });

@@ -199,6 +199,109 @@ describe('logWebhookEvent R2 storage', () => {
     expect(mockCaptureException).not.toHaveBeenCalled();
   });
 
+  test('stores the payload and headers in the row when the upload is aborted', async () => {
+    mockPutWebhookEventObject.mockRejectedValueOnce(
+      new DOMException('This operation was aborted', 'AbortError')
+    );
+    const eventSignature = `r2-${crypto.randomUUID()}`;
+    const payload = { action: 'opened', comment: { body: 'aborted\u0000payload' } };
+    const headers = { 'x-github-event': 'pull_request' };
+
+    const result = await logWebhookEvent({
+      ...eventInput(user.id, eventSignature),
+      payload,
+      headers,
+    });
+    expect((await findEventBySignature(eventSignature)).payload).toBeNull();
+    await runAfterCallbacks();
+
+    const stored = await findEventBySignature(eventSignature);
+    expect(stored.payload).toEqual({ action: 'opened', comment: { body: 'abortedpayload' } });
+    expect(stored.headers).toEqual(headers);
+    expect(loggedLines(mockWarn)).toEqual([
+      {
+        event: 'webhook_event_body_stored_in_table',
+        reason: 'upload_aborted',
+        eventId: result.event?.id,
+        platform: 'github',
+      },
+    ]);
+    expect(loggedLines(mockError)).toEqual([
+      {
+        event: 'webhook_event_object_failed',
+        stage: 'upload',
+        eventId: result.event?.id,
+        platform: 'github',
+        errorType: 'AbortError',
+      },
+    ]);
+    expect(mockCaptureException).toHaveBeenCalledWith(
+      expect.any(Error),
+      expect.objectContaining({ tags: { source: 'webhook_event_object', stage: 'upload' } })
+    );
+    expect(JSON.stringify(mockWarn.mock.calls)).not.toContain('abortedpayload');
+  });
+
+  test('stores the payload and headers in the row when the upload times out', async () => {
+    mockPutWebhookEventObject.mockRejectedValueOnce(
+      Object.assign(new Error('timed out'), { name: 'TimeoutError' })
+    );
+    const eventSignature = `r2-${crypto.randomUUID()}`;
+    const payload = { action: 'opened' };
+    const headers = { 'x-github-event': 'pull_request' };
+
+    const result = await logWebhookEvent({
+      ...eventInput(user.id, eventSignature),
+      payload,
+      headers,
+    });
+    await runAfterCallbacks();
+
+    const stored = await findEventBySignature(eventSignature);
+    expect(stored.payload).toEqual(payload);
+    expect(stored.headers).toEqual(headers);
+    expect(loggedLines(mockWarn)).toEqual([
+      {
+        event: 'webhook_event_body_stored_in_table',
+        reason: 'upload_aborted',
+        eventId: result.event?.id,
+        platform: 'github',
+      },
+    ]);
+    expect(loggedLines(mockError)).toEqual([
+      {
+        event: 'webhook_event_object_failed',
+        stage: 'upload',
+        eventId: result.event?.id,
+        platform: 'github',
+        errorType: 'TimeoutError',
+      },
+    ]);
+  });
+
+  test('logs no table warning when an aborted upload event was released first', async () => {
+    mockPutWebhookEventObject.mockRejectedValueOnce(
+      new DOMException('The operation timed out', 'TimeoutError')
+    );
+    const signature = `r2-${crypto.randomUUID()}`;
+    const { event } = await logWebhookEvent(eventInput(user.id, signature));
+    if (!event) throw new Error('expected a stored event');
+    await releaseWebhookEvent(event, signature);
+
+    await runAfterCallbacks();
+
+    expect(mockWarn).not.toHaveBeenCalled();
+    expect(loggedLines(mockError)).toEqual([
+      {
+        event: 'webhook_event_object_failed',
+        stage: 'upload',
+        eventId: event.id,
+        platform: 'github',
+        errorType: 'TimeoutError',
+      },
+    ]);
+  });
+
   test('restores nothing when the event was released before the access key fallback', async () => {
     mockPutWebhookEventObject.mockRejectedValueOnce(
       new WebhookEventsCredentialsNotConfiguredError('not configured')
