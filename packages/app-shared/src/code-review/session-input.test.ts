@@ -40,13 +40,23 @@ describe('CodeReviewSessionInputSchema', () => {
     expect(parsed.futureField).toBe('kept');
   });
 
-  it.each(['', 'x'.repeat(256), 42])(
-    'falls back to an omitted reviewBaseBranch for invalid value %j',
-    reviewBaseBranch => {
-      const parsed = CodeReviewSessionInputSchema.parse({ ...baseInput, reviewBaseBranch });
-      expect(parsed.reviewBaseBranch).toBeUndefined();
-    }
-  );
+  it.each([
+    '',
+    'x'.repeat(256),
+    42,
+    'HEAD',
+    'refs/heads/main',
+    '--upload-pack=other',
+    'bad..ref',
+    'bad:ref',
+    "bad'ref",
+    'feature.lock',
+    ' feature',
+    'feature ',
+  ])('falls back to an omitted reviewBaseBranch for invalid value %j', reviewBaseBranch => {
+    const parsed = CodeReviewSessionInputSchema.parse({ ...baseInput, reviewBaseBranch });
+    expect(parsed.reviewBaseBranch).toBeUndefined();
+  });
 
   const invalidCases: Array<{ field: string; override: Record<string, unknown> }> = [
     { field: 'prompt', override: { prompt: undefined } },

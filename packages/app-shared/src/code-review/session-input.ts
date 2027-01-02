@@ -1,4 +1,5 @@
 import * as z from 'zod';
+import { optionalReviewBaseBranchSchema } from '@kilocode/session-ingest-contracts';
 import {
   MCPServerConfigSchema,
   RuntimeAgentInputSchema,
@@ -83,7 +84,7 @@ export const CodeReviewSessionInputSchema = z.looseObject({
   model: z.string(),
   variant: z.string().optional(),
   upstreamBranch: z.string(),
-  reviewBaseBranch: z.string().min(1).max(255).optional().catch(undefined),
+  reviewBaseBranch: optionalReviewBaseBranchSchema,
   githubToken: z.string().optional(),
   gitToken: z.string().optional(),
   platform: z.enum(CODE_REVIEW_PLATFORMS).optional(),

@@ -1,9 +1,13 @@
 import { z } from 'zod';
 
 /**
- * Mirrors `MAX_GIT_BRANCH_LENGTH` from `@kilocode/session-ingest-contracts` for
- * the isolated wrapper build, which cannot resolve that package.
- * `git-branch-max-length.parity.test.ts` keeps the two values equal.
+ * Wrapper-safe mirror of `@kilocode/session-ingest-contracts` for the isolated
+ * wrapper build, which cannot resolve that package. This file must stay free of
+ * runtime imports from that package. `git-branch-max-length.parity.test.ts`
+ * keeps the branch-validation helpers and schemas below in parity with the
+ * canonical exports (`GitBranchNameValidationOptions`, `isValidGitBranchName`,
+ * `branchNameSchema`, `optionalReviewBaseBranchSchema`, and
+ * `MAX_GIT_BRANCH_LENGTH`).
  */
 export const MAX_GIT_BRANCH_LENGTH = 256;
 
