@@ -9,7 +9,7 @@ import {
   validateFeatureHeader,
   type FeatureValue,
 } from '@kilocode/app-shared/platforms';
-import { fetchWithTimeout } from '@kilocode/worker-utils';
+import { fetchWithTimeout, readBoundedBody } from '@kilocode/worker-utils';
 import { verifyKiloTokenForPolicy } from '@kilocode/worker-utils/kilo-token-policy';
 import {
   issueRuntimeProxyAttestation,
@@ -30,6 +30,7 @@ import type { PersistenceEnv } from './persistence/types.js';
 import { providerBaseUrlEncodedInToken } from './kilo/kilo-targets.js';
 
 const MODEL_VALIDATION_TIMEOUT_MS = 5_000;
+const MODEL_VALIDATION_RESPONSE_MAX_BYTES = 64 * 1024;
 const MODEL_VALIDATION_DEADLINE_MS = MODEL_VALIDATION_TIMEOUT_MS;
 const MODEL_VALIDATION_MAX_ATTEMPTS = 3;
 const MODEL_VALIDATION_RETRY_BASE_DELAY_MS = 100;
@@ -110,6 +111,9 @@ type ModelValidationFailureCategory =
   | 'fetch-timeout'
   | 'fetch-error'
   | 'invalid-json'
+  | 'response-too-large'
+  | 'response-timeout'
+  | 'response-read-failed'
   | 'invalid-schema'
   | 'http-error'
   | 'cooldown';
@@ -294,6 +298,52 @@ async function fetchValidationResponse(
   }
 }
 
+type BoundedValidationResponseRead =
+  | { ok: true; body: unknown }
+  | {
+      ok: false;
+      failureCategory: ModelValidationFailureCategory;
+      retryable: boolean;
+    };
+
+async function readBoundedResponseJson(
+  response: Response,
+  maxBytes: number,
+  deadlineMs: number
+): Promise<BoundedValidationResponseRead> {
+  if (response.body === null) {
+    return { ok: false, failureCategory: 'response-read-failed', retryable: true };
+  }
+  const startedAt = Date.now();
+  const read = await readBoundedBody(response.body, maxBytes, { deadlineMs });
+  if (!read.ok) {
+    switch (read.reason) {
+      case 'too_large':
+        return { ok: false, failureCategory: 'response-too-large', retryable: false };
+      case 'timeout':
+        return { ok: false, failureCategory: 'response-timeout', retryable: true };
+      case 'aborted':
+      case 'failed':
+        // fetchWithTimeout's attempt timer can abort the wrapped stream just before this
+        // read's own deadline fires; classify that race by the elapsed deadline.
+        if (Date.now() - startedAt >= deadlineMs) {
+          return { ok: false, failureCategory: 'response-timeout', retryable: true };
+        }
+        return { ok: false, failureCategory: 'response-read-failed', retryable: true };
+    }
+  }
+  try {
+    return {
+      ok: true,
+      body: JSON.parse(
+        new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(read.bytes)
+      ),
+    };
+  } catch {
+    return { ok: false, failureCategory: 'invalid-json', retryable: true };
+  }
+}
+
 function isTransientValidationStatus(status: number): boolean {
   return status === 429 || (status >= 500 && status <= 599);
 }
@@ -472,11 +522,14 @@ async function validateEndpoint(
       continue;
     }
 
-    let body: unknown;
-    try {
-      body = await response.json();
-    } catch {
-      logValidationAttemptFailure(source, attempt + 1, 'invalid-json');
+    const readResult = await readBoundedResponseJson(
+      response,
+      MODEL_VALIDATION_RESPONSE_MAX_BYTES,
+      remainingDeadlineMs()
+    );
+    if (!readResult.ok) {
+      logValidationAttemptFailure(source, attempt + 1, readResult.failureCategory);
+      if (!readResult.retryable) return { type: 'unavailable' };
       if (attempt < MODEL_VALIDATION_MAX_ATTEMPTS - 1) {
         if (!(await waitForRetry(boundedJitteredBackoffMs(attempt)))) {
           return { type: 'unavailable' };
@@ -485,7 +538,7 @@ async function validateEndpoint(
       continue;
     }
 
-    const parsed = officialValidationResponseSchema.safeParse(body);
+    const parsed = officialValidationResponseSchema.safeParse(readResult.body);
     if (parsed.success) {
       return { type: 'validated', valid: parsed.data.valid };
     }
