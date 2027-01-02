@@ -93,8 +93,8 @@ export const INTERNAL_BOT_ORGANIZATION_ROLES = [
 
 /**
  * Who can hold a scope: any user; only a member of the organization the token is bound to, in any
- * role or in one of the listed roles at mint; or the people on a named staff list (for the
- * development-read and database-lease scopes, the STS person policy, design 4.3).
+ * role or in one of the listed roles at mint; or the people on a named staff list (for
+ * `uts:keys.revoke-kid` and `uts:recovery.clear`, both gated by `UTS_KEYS_STAFF_LIST`).
  */
 export type ScopeSubjects =
   | { kind: 'any_user' }
@@ -230,7 +230,10 @@ export const KILO_API_INDEXING_SCOPES = {
  * the widget shows; without one the widget is personal.
  */
 export const KILO_API_HOME_WIDGET_SCOPE = 'kilo-api:home-widget.use';
-/** The user's security view on the web app: sessions, devices, sign-in methods, audit events. */
+/**
+ * The user's security view on the web app: sign-ins, sessions, credentials, and security notices
+ * (`SecurityViewSchema`).
+ */
 export const UTS_SECURITY_READ_SCOPE = 'uts:security.read';
 /**
  * The web BFF's bootstrap scope at its code exchange: reads the caller's own browser session
