@@ -19,6 +19,25 @@ const REQUIRED_FILES = [NODE_VERSION_FILE, ROOT_MANIFEST, LOCKFILE, WORKSPACE_FI
 const OPTIONAL = [NPMRC, PNPMFILE_CJS, PNPMFILE_MJS];
 export const SEED_KEY_FILES = [...REQUIRED_FILES, ...OPTIONAL];
 export const SEED_KEY_PATTERNS = ['**/package.json', 'patches/**'];
+export const PRELINKED_LAYOUT_REVISION = 'v1';
+export const PRELINKED_DEPS_MANIFEST_VERSION = 1;
+const HEX64_RE = /^[0-9a-f]{64}$/;
+const RUNNER_IMAGE_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+const MAX_FILTERS = 64;
+const MAX_WORKSPACE_DIRS = 4096;
+const MAX_TRACKED_PATCHES = 4096;
+const PRELINKED_MANIFEST_FIELDS = Object.freeze([
+  'version',
+  'graphKey',
+  'seedKey',
+  'filters',
+  'ignoreScripts',
+  'platform',
+  'arch',
+  'runnerImageDigest',
+  'workspaceDirs',
+  'linkedWorkspaceDirs',
+]);
 const USAGE =
   'usage: pnpm-seed-key.mjs [--root DIR] [--platform VALUE] [--arch VALUE] ' +
   '[--libc VALUE] [--node-version VALUE] [--pnpm-version VALUE]';
@@ -73,7 +92,30 @@ function parseRootManifest(bytes) {
   return parsed;
 }
 
-function trackedPatches(root) {
+function explicitTrackedPatches(value) {
+  if (!Array.isArray(value)) fail('trackedPatches must be an array');
+  if (value.length > MAX_TRACKED_PATCHES) fail('trackedPatches is too large');
+  const paths = new Set();
+  for (const entry of value) {
+    if (
+      typeof entry !== 'string' ||
+      entry.length === 0 ||
+      entry.length > 512 ||
+      !entry.startsWith('patches/') ||
+      entry.includes('\\') ||
+      /[\0\r\n]/.test(entry) ||
+      entry.split('/').some(part => part === '' || part === '.' || part === '..')
+    ) {
+      fail('invalid tracked patch path');
+    }
+    if (paths.has(entry)) fail('duplicate tracked patch path');
+    paths.add(entry);
+  }
+  return [...paths].sort();
+}
+
+function trackedPatches(root, explicit) {
+  if (explicit !== undefined) return explicitTrackedPatches(explicit);
   const output = execFileSync('git', ['ls-files', '-z', '--', 'patches'], {
     cwd: root,
     encoding: 'utf8',
@@ -89,7 +131,7 @@ function detectLibc(platform) {
   return process.report?.getReport?.()?.header?.glibcVersionRuntime ? 'glibc' : 'musl';
 }
 
-function collect(root) {
+function collect(root, trackedPatchList) {
   const files = new Map();
   const read = (relativePath, required = true) => {
     if (files.has(relativePath)) return files.get(relativePath);
@@ -117,7 +159,7 @@ function collect(root) {
     fail('cannot read workspace packages');
   }
   for (const dir of workspaces) read(`${dir}/package.json`);
-  const patches = trackedPatches(root);
+  const patches = trackedPatches(root, trackedPatchList);
   for (const path of patches) read(path, false);
   const paths = new Set(files.keys());
   if (patches.length === 0) paths.add('patches/');
@@ -143,12 +185,157 @@ export function computePnpmSeedKey(options = {}) {
   const architecture = tupleValue(options.arch ?? process.arch, 'arch');
   const libc = tupleValue(options.libc ?? detectLibc(platform), 'libc');
   const nodeVersion = tupleValue(options.nodeVersion ?? process.versions.node, 'nodeVersion');
-  const { rootManifest, entries } = collect(root);
+  const { rootManifest, entries } = collect(root, options.trackedPatches);
   const pnpmVersion = tupleValue(
     options.pnpmVersion ?? defaultPnpmVersion(rootManifest),
     'pnpmVersion'
   );
   return encodeSeedKey(platform, architecture, libc, nodeVersion, pnpmVersion, entries);
+}
+
+function hex64Value(value, name) {
+  if (typeof value !== 'string' || !HEX64_RE.test(value)) fail(`invalid ${name}`);
+  return value;
+}
+
+function runnerImageDigestValue(value) {
+  if (typeof value !== 'string' || !RUNNER_IMAGE_DIGEST_RE.test(value)) {
+    fail('invalid runnerImageDigest');
+  }
+  return value;
+}
+
+export function validatePrelinkedFilters(value) {
+  if (!Array.isArray(value) || value.length > MAX_FILTERS) fail('invalid filters');
+  const filters = [];
+  const seen = new Set();
+  for (const entry of value) {
+    const filter = tupleValue(entry, 'filter');
+    if (seen.has(filter)) fail('duplicate filter');
+    seen.add(filter);
+    filters.push(filter);
+  }
+  return filters;
+}
+
+function safeRelativeDir(value) {
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    value.length > 512 ||
+    value.includes('\\') ||
+    /[\0\r\n]/.test(value) ||
+    value.startsWith('/') ||
+    /^[A-Za-z]:/.test(value) ||
+    value.split('/').some(part => part === '' || part === '.' || part === '..')
+  ) {
+    fail('invalid workspaceDirs entry');
+  }
+  return value;
+}
+
+export function validatePrelinkedWorkspaceDirs(value) {
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_WORKSPACE_DIRS) {
+    fail('invalid workspaceDirs');
+  }
+  const dirs = [];
+  const seen = new Set();
+  for (const entry of value) {
+    const dir = safeRelativeDir(entry);
+    if (seen.has(dir)) fail('duplicate workspaceDirs entry');
+    seen.add(dir);
+    dirs.push(dir);
+  }
+  for (let index = 1; index < dirs.length; index += 1) {
+    if (dirs[index - 1] > dirs[index]) fail('workspaceDirs must be sorted');
+  }
+  return dirs;
+}
+
+function validateLinkedWorkspaceDirs(value, workspaceDirs) {
+  if (!Array.isArray(value) || value.length > MAX_WORKSPACE_DIRS) {
+    fail('invalid linkedWorkspaceDirs');
+  }
+  const linked = [];
+  const seen = new Set();
+  for (const entry of value) {
+    const dir = safeRelativeDir(entry);
+    if (seen.has(dir)) fail('duplicate linkedWorkspaceDirs entry');
+    seen.add(dir);
+    linked.push(dir);
+  }
+  for (let index = 1; index < linked.length; index += 1) {
+    if (linked[index - 1] > linked[index]) fail('linkedWorkspaceDirs must be sorted');
+  }
+  const workspaceSet = new Set(workspaceDirs);
+  for (const dir of linked) {
+    if (!workspaceSet.has(dir)) fail('linkedWorkspaceDirs must be a subset of workspaceDirs');
+  }
+  return linked;
+}
+
+export function computePrelinkedGraphKey(options = {}) {
+  const root = resolve(options.root ?? process.cwd());
+  const platform = tupleValue(options.platform ?? process.platform, 'platform');
+  const architecture = tupleValue(options.arch ?? process.arch, 'arch');
+  const layoutRevision = tupleValue(
+    options.layoutRevision ?? PRELINKED_LAYOUT_REVISION,
+    'layoutRevision'
+  );
+  if (layoutRevision !== PRELINKED_LAYOUT_REVISION) fail('unsupported layoutRevision');
+  const runnerImageDigest = runnerImageDigestValue(options.runnerImageDigest);
+  if (typeof options.ignoreScripts !== 'boolean') fail('invalid ignoreScripts');
+  const filters = validatePrelinkedFilters(options.filters ?? []);
+  const seedKey =
+    options.seedKey === undefined
+      ? computePnpmSeedKey({ ...options, root, platform, arch: architecture })
+      : hex64Value(options.seedKey, 'seedKey');
+  const chunks = [Buffer.from('kwf-prelinked-deps-graph-v1', 'utf8')];
+  for (const value of [
+    seedKey,
+    layoutRevision,
+    platform,
+    architecture,
+    options.ignoreScripts ? 'ignore-scripts' : 'run-scripts',
+    runnerImageDigest,
+    String(filters.length),
+    ...filters,
+  ]) {
+    chunks.push(frameUtf8(value));
+  }
+  return createHash('sha256').update(Buffer.concat(chunks)).digest('hex');
+}
+
+export function validatePrelinkedDepsManifest(value) {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    fail('prelinked dependencies manifest must be an object');
+  }
+  const keys = Object.keys(value);
+  if (
+    keys.length !== PRELINKED_MANIFEST_FIELDS.length ||
+    keys.some(key => !PRELINKED_MANIFEST_FIELDS.includes(key))
+  ) {
+    fail('invalid prelinked dependencies manifest fields');
+  }
+  if (value.version !== PRELINKED_DEPS_MANIFEST_VERSION) {
+    fail('invalid prelinked dependencies manifest version');
+  }
+  const workspaceDirs = validatePrelinkedWorkspaceDirs(value.workspaceDirs);
+  return {
+    version: PRELINKED_DEPS_MANIFEST_VERSION,
+    graphKey: hex64Value(value.graphKey, 'graphKey'),
+    seedKey: hex64Value(value.seedKey, 'seedKey'),
+    filters: validatePrelinkedFilters(value.filters),
+    ignoreScripts:
+      typeof value.ignoreScripts === 'boolean'
+        ? value.ignoreScripts
+        : fail('invalid ignoreScripts'),
+    platform: tupleValue(value.platform, 'platform'),
+    arch: tupleValue(value.arch, 'arch'),
+    runnerImageDigest: runnerImageDigestValue(value.runnerImageDigest),
+    workspaceDirs,
+    linkedWorkspaceDirs: validateLinkedWorkspaceDirs(value.linkedWorkspaceDirs, workspaceDirs),
+  };
 }
 
 const KEY_FLAGS = new Map([

@@ -19,7 +19,14 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { load } from 'js-yaml';
 import { computeTtscPluginKey } from './kwf-task.mjs';
-import { computePnpmSeedKey, SEED_KEY_FILES, SEED_KEY_PATTERNS } from './pnpm-seed-key.mjs';
+import {
+  PRELINKED_LAYOUT_REVISION,
+  SEED_KEY_FILES,
+  SEED_KEY_PATTERNS,
+  computePnpmSeedKey,
+  computePrelinkedGraphKey,
+  validatePrelinkedDepsManifest,
+} from './pnpm-seed-key.mjs';
 import * as P from './publish-pnpm-seed.mjs';
 import * as T from './ttsc-seed.mjs';
 
@@ -1862,4 +1869,179 @@ test('seed publish triggers and job gates are exactly main only', () => {
   assert.match(binding.production, /^[01]$/);
   assert.ok(binding.targets.includes('github:repo'));
   assert.match(binding.description, /first manual proof|flip to '1'/);
+});
+
+test('seed key accepts an explicit tracked patch inventory without git metadata', t => {
+  const repo = createFixture(t);
+  repo.write('patches/a.patch', 'diff --git a/a b/a\n');
+  repo.git('add', 'patches/a.patch');
+  const expected = computePnpmSeedKey(keyOptions(repo));
+  rmSync(join(repo.root, '.git'), { recursive: true, force: true });
+  assert.throws(() => computePnpmSeedKey(keyOptions(repo)));
+  assert.equal(
+    computePnpmSeedKey(
+      keyOptions(repo, { trackedPatches: ['patches/fix.patch', 'patches/a.patch'] })
+    ),
+    expected
+  );
+  assert.equal(
+    computePnpmSeedKey(
+      keyOptions(repo, { trackedPatches: ['patches/a.patch', 'patches/fix.patch'] })
+    ),
+    expected,
+    'explicit tracked patch order is canonicalized'
+  );
+  assert.notEqual(
+    computePnpmSeedKey(keyOptions(repo, { trackedPatches: ['patches/fix.patch'] })),
+    expected,
+    'an omitted tracked patch changes the seed key'
+  );
+  assert.throws(
+    () => computePnpmSeedKey(keyOptions(repo, { trackedPatches: ['../escape.patch'] })),
+    /invalid tracked patch path/
+  );
+  assert.throws(
+    () =>
+      computePnpmSeedKey(
+        keyOptions(repo, { trackedPatches: ['patches/a.patch', 'patches/a.patch'] })
+      ),
+    /duplicate tracked patch path/
+  );
+});
+
+test('prelinked graph key binds seed, filter order, flags, platform, arch, digest and layout', t => {
+  const repo = createFixture(t);
+  const seedKey = computePnpmSeedKey(keyOptions(repo));
+  const base = {
+    filters: ['cloudflare-usage-ingest', '@kilocode/env-config', 'kilocode-monorepo'],
+    ignoreScripts: true,
+    runnerImageDigest: `sha256:${'a'.repeat(64)}`,
+  };
+  const graphKey = extra =>
+    computePrelinkedGraphKey({
+      root: repo.root,
+      ...TOOL,
+      ...VERSIONS,
+      seedKey,
+      ...base,
+      ...extra,
+    });
+  const baseKey = graphKey({});
+  assert.match(baseKey, /^[0-9a-f]{64}$/);
+  assert.equal(
+    graphKey({ layoutRevision: PRELINKED_LAYOUT_REVISION }),
+    baseKey,
+    'the v1 layout revision is explicit and stable'
+  );
+  assert.equal(
+    graphKey({ filters: [...base.filters] }),
+    baseKey,
+    'identical ordered filters produce the same graph key'
+  );
+  assert.notEqual(
+    graphKey({
+      filters: ['@kilocode/env-config', 'cloudflare-usage-ingest', 'kilocode-monorepo'],
+    }),
+    baseKey,
+    'filter order changes the graph key'
+  );
+  assert.notEqual(graphKey({ ignoreScripts: false }), baseKey);
+  assert.notEqual(graphKey({ runnerImageDigest: `sha256:${'b'.repeat(64)}` }), baseKey);
+  assert.notEqual(graphKey({ platform: 'darwin' }), baseKey);
+  assert.notEqual(graphKey({ arch: 'arm64' }), baseKey);
+  assert.throws(() => graphKey({ layoutRevision: 'v2' }), /unsupported layoutRevision/);
+
+  repo.write('pnpm-lock.yaml', "lockfileVersion: '9.0'\n# changed\n");
+  const changedSeedKey = computePnpmSeedKey(keyOptions(repo));
+  assert.notEqual(changedSeedKey, seedKey);
+  assert.notEqual(
+    computePrelinkedGraphKey({
+      root: repo.root,
+      ...TOOL,
+      ...VERSIONS,
+      seedKey: changedSeedKey,
+      ...base,
+    }),
+    baseKey,
+    'a changed seed key changes the graph key'
+  );
+
+  const manifest = {
+    version: 1,
+    graphKey: baseKey,
+    seedKey,
+    filters: base.filters,
+    ignoreScripts: true,
+    platform: TOOL.platform,
+    arch: TOOL.arch,
+    runnerImageDigest: base.runnerImageDigest,
+    workspaceDirs: ['packages/a'],
+    linkedWorkspaceDirs: ['packages/a'],
+  };
+  assert.deepEqual(validatePrelinkedDepsManifest(manifest), manifest);
+  assert.deepEqual(validatePrelinkedDepsManifest({ ...manifest, linkedWorkspaceDirs: [] }), {
+    ...manifest,
+    linkedWorkspaceDirs: [],
+  });
+  assert.throws(
+    () => validatePrelinkedDepsManifest({ ...manifest, unexpected: true }),
+    /invalid prelinked dependencies manifest fields/
+  );
+  assert.throws(
+    () => validatePrelinkedDepsManifest({ ...manifest, version: 2 }),
+    /invalid prelinked dependencies manifest version/
+  );
+  assert.throws(
+    () => validatePrelinkedDepsManifest({ ...manifest, graphKey: 'short' }),
+    /invalid graphKey/
+  );
+  assert.throws(
+    () => validatePrelinkedDepsManifest({ ...manifest, filters: ['a', 'a'] }),
+    /duplicate filter/
+  );
+  assert.throws(
+    () => validatePrelinkedDepsManifest({ ...manifest, ignoreScripts: 'yes' }),
+    /invalid ignoreScripts/
+  );
+  assert.throws(
+    () => validatePrelinkedDepsManifest({ ...manifest, runnerImageDigest: 'sha256:short' }),
+    /invalid runnerImageDigest/
+  );
+  assert.throws(
+    () =>
+      validatePrelinkedDepsManifest({
+        ...manifest,
+        workspaceDirs: ['packages/a', 'apps/x'],
+      }),
+    /workspaceDirs must be sorted/
+  );
+  assert.throws(
+    () => validatePrelinkedDepsManifest({ ...manifest, workspaceDirs: [] }),
+    /invalid workspaceDirs/
+  );
+  assert.throws(
+    () => validatePrelinkedDepsManifest({ ...manifest, linkedWorkspaceDirs: 'packages/a' }),
+    /invalid linkedWorkspaceDirs/
+  );
+  assert.throws(
+    () =>
+      validatePrelinkedDepsManifest({
+        ...manifest,
+        linkedWorkspaceDirs: ['packages/a', 'packages/a'],
+      }),
+    /duplicate linkedWorkspaceDirs entry/
+  );
+  assert.throws(
+    () =>
+      validatePrelinkedDepsManifest({
+        ...manifest,
+        workspaceDirs: ['apps/x', 'packages/a'],
+        linkedWorkspaceDirs: ['packages/a', 'apps/x'],
+      }),
+    /linkedWorkspaceDirs must be sorted/
+  );
+  assert.throws(
+    () => validatePrelinkedDepsManifest({ ...manifest, linkedWorkspaceDirs: ['apps/x'] }),
+    /linkedWorkspaceDirs must be a subset of workspaceDirs/
+  );
 });

@@ -4,11 +4,15 @@ import { createHash } from 'node:crypto';
 import {
   chmodSync,
   copyFileSync,
+  cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
+  readlinkSync,
+  renameSync,
   rmSync,
   symlinkSync,
   truncateSync,
@@ -20,10 +24,17 @@ import { Writable } from 'node:stream';
 import test, { after, before } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { workspaceDirs } from '../affected-workspaces.mjs';
 import { MOBILE_RELATED_SHARD_COUNT } from './full-inventory.mjs';
 import { isLiveProcess } from './process-liveness.mjs';
 import { buildNativePlan } from './kwf-plan.mjs';
 import { MAX_RELATED_WEB_FILES } from './match-path-filters.mjs';
+import {
+  computePnpmSeedKey,
+  computePrelinkedGraphKey,
+  validatePrelinkedDepsManifest,
+} from './pnpm-seed-key.mjs';
+import { assertSafePnpmWorkspaceYaml } from './kwf-prewarm-dependencies.mjs';
 import {
   procsForCpus,
   runOxlintParallel,
@@ -48,6 +59,24 @@ import {
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const taskScript = join(repoRoot, 'scripts/ci/kwf-task.mjs');
+const RESULT_SCHEMA_KEYS = [
+  'annotations',
+  'durationMs',
+  'exitCode',
+  'outputTail',
+  'status',
+  'summary',
+  'taskKey',
+  'version',
+];
+
+function assertStrictResultKeys(result, label) {
+  assert.deepEqual(
+    Object.keys(result).sort(),
+    RESULT_SCHEMA_KEYS,
+    `${label} serializes only the existing ExecuteResultFileSchema keys`
+  );
+}
 
 const TASK_FIXTURE_WORKSPACES = [
   ['apps/web', 'web', ['@kilocode/shared', '@kilocode/db']],
@@ -1533,6 +1562,8 @@ test('kwf-task CLI executes a fast task and writes a bounded result', () => {
   assert.ok(Buffer.byteLength(readFileSync(resultPath)) <= MAX_RESULT_BYTES);
   assert.equal(result.outputTail.split('formatted ok').length - 1, 1);
   assert.ok(result.outputTail.endsWith('formatted ok\n'));
+  assertStrictResultKeys(result, 'fast CLI result-out');
+  assert.match(run.stderr, /kwf-task: install /, 'install timing uses stderr diagnostics');
 });
 
 test('kwf-task CLI enforces timeoutSeconds and terminates the child', () => {
@@ -2616,6 +2647,7 @@ test('kwf-task wire output is compact and strictly bounded with multibyte annota
   const fileResult = JSON.parse(fileBytes.toString('utf8'));
   assert.equal(fileResult.status, 'failure');
   assert.ok(fileResult.annotations.length <= MAX_ANNOTATIONS);
+  assertStrictResultKeys(fileResult, 'bounded CLI result-out');
 
   const stdoutRun = spawnSync(process.execPath, [taskScript], {
     cwd: workDir,
@@ -2627,7 +2659,9 @@ test('kwf-task wire output is compact and strictly bounded with multibyte annota
   const stdoutText = stdoutRun.stdout.toString('utf8');
   assert.ok(stdoutText.endsWith('\n'));
   assert.ok(!stdoutText.slice(0, -1).includes('\n'), 'stdout uses the compact serialization');
-  assert.equal(JSON.parse(stdoutText).status, 'failure');
+  const stdoutResult = JSON.parse(stdoutText);
+  assert.equal(stdoutResult.status, 'failure');
+  assertStrictResultKeys(stdoutResult, 'bounded CLI stdout');
 });
 
 test('kwf-task CLI reports unsupported capabilities as non-green without spawning', () => {
@@ -5008,6 +5042,1095 @@ test('executeTask times out when the deadline expires during a cache hit', async
   );
 });
 
+const PRELINKED_RUNNER_DIGEST = `sha256:${'a'.repeat(64)}`;
+const PRELINKED_RUNNER_DIGEST_ENV = 'KWF_RUNNER_IMAGE_DIGEST';
+const PRELINKED_MANIFEST_ENV = 'KWF_PRELINKED_DEPS_MANIFEST';
+const PRELINKED_CONSUMER_SOURCE = [
+  "const { existsSync, readFileSync } = require('node:fs');",
+  "const file = 'node_modules/.cache/ttsc/plugins/marker.txt';",
+  "console.log(existsSync(file) ? `restored:${readFileSync(file, 'utf8').trim()}` : 'restored-miss');",
+  'console.log(`verify-env:${String(process.env.pnpm_config_verify_deps_before_run)}`);',
+  "console.log('consumer-ran');",
+  '',
+].join('\n');
+
+function withPrelinkedEnv(manifestPath, runnerDigest, callback) {
+  const previousManifest = process.env[PRELINKED_MANIFEST_ENV];
+  const previousDigest = process.env[PRELINKED_RUNNER_DIGEST_ENV];
+  if (manifestPath === undefined) delete process.env[PRELINKED_MANIFEST_ENV];
+  else process.env[PRELINKED_MANIFEST_ENV] = manifestPath;
+  if (runnerDigest === undefined) delete process.env[PRELINKED_RUNNER_DIGEST_ENV];
+  else process.env[PRELINKED_RUNNER_DIGEST_ENV] = runnerDigest;
+  const restore = () => {
+    if (previousManifest === undefined) delete process.env[PRELINKED_MANIFEST_ENV];
+    else process.env[PRELINKED_MANIFEST_ENV] = previousManifest;
+    if (previousDigest === undefined) delete process.env[PRELINKED_RUNNER_DIGEST_ENV];
+    else process.env[PRELINKED_RUNNER_DIGEST_ENV] = previousDigest;
+  };
+  try {
+    const result = callback();
+    if (result && typeof result.then === 'function') return result.finally(restore);
+    restore();
+    return result;
+  } catch (error) {
+    restore();
+    throw error;
+  }
+}
+
+function writePnpmRecorder(workDir, logPath, options = {}) {
+  const delay =
+    Number.isInteger(options.installDelayMs) && options.installDelayMs > 0
+      ? options.installDelayMs
+      : 0;
+  const failOffline = options.failOffline === true;
+  writeExecutable(
+    join(workDir, 'node_modules', '.bin', 'pnpm'),
+    `#!${process.execPath}
+const { appendFileSync, readFileSync } = require('node:fs');
+const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+if (args[0] === 'install') {
+  appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ kind: 'install', args }) + '\\n');
+  if (${delay} > 0) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${delay});
+  }
+  if (${failOffline ? 'true' : 'false'} && args.includes('--offline')) process.exit(1);
+  process.exit(0);
+}
+appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ kind: 'other', args }) + '\\n');
+if (args[0] === 'run') {
+  const manifest = JSON.parse(readFileSync('package.json', 'utf8'));
+  const script = manifest.scripts?.[args[1]];
+  if (!script) process.exit(1);
+  const result = spawnSync(script, { shell: true, stdio: 'inherit' });
+  process.exit(result.status ?? 1);
+}
+process.exit(0);
+`
+  );
+}
+
+function readPnpmLog(logPath) {
+  if (!existsSync(logPath)) return [];
+  const text = readFileSync(logPath, 'utf8').trim();
+  if (!text) return [];
+  return text.split('\n').map(line => JSON.parse(line));
+}
+
+function makePrelinkedFixture(name, options = {}) {
+  const workDir = join(rootDir, name);
+  mkdirSync(workDir, { recursive: true });
+  writePluginCacheFixtureFiles(workDir);
+  writeFileSync(join(workDir, '.nvmrc'), '24.24.0\n');
+  mkdirSync(join(workDir, 'packages/lib'), { recursive: true });
+  writeFileSync(
+    join(workDir, 'packages/lib/package.json'),
+    '{"name":"@fixture/lib","private":true}\n'
+  );
+  mkdirSync(join(workDir, 'packages/lib/node_modules'), { recursive: true });
+  const kind = options.kind ?? 'format-check';
+  const scripts =
+    kind === 'format-check'
+      ? { 'format:check': 'node consumer.js' }
+      : kind === 'test-scripts-shard'
+        ? { 'test:scripts': 'node consumer.js' }
+        : { 'format:check': 'node consumer.js' };
+  writeFileSync(
+    join(workDir, 'package.json'),
+    `${JSON.stringify(
+      {
+        name: `${name}-fixture`,
+        private: true,
+        packageManager: 'pnpm@11.1.2',
+        scripts,
+      },
+      null,
+      2
+    )}\n`
+  );
+  writeFileSync(join(workDir, 'consumer.js'), PRELINKED_CONSUMER_SOURCE);
+  if (kind === 'ci-wiring-shard') {
+    mkdirSync(join(workDir, 'scripts/ci'), { recursive: true });
+    writeFileSync(
+      join(workDir, 'scripts/ci-wiring-suites.mjs'),
+      "console.log('wiring-consumer-ran');\n"
+    );
+  }
+  execFileSync('git', ['init', '--quiet'], { cwd: workDir });
+  if (options.patches === true) {
+    mkdirSync(join(workDir, 'patches'), { recursive: true });
+    writeFileSync(join(workDir, 'patches/fix.patch'), 'diff --git a/x b/x\n');
+    execFileSync('git', ['add', 'patches/fix.patch'], { cwd: workDir });
+  }
+  writePnpmRecorder(
+    workDir,
+    options.logPath ?? join(workDir, 'pnpm.log'),
+    options.pnpmOptions ?? {}
+  );
+  writeFileSync(join(workDir, 'node_modules/.modules.yaml'), 'hoistedDependencies: {}\n');
+  return workDir;
+}
+
+function buildPrelinkedPayload(workDir, options = {}) {
+  const task = options.task ?? installTask({ kind: 'format-check' });
+  const plan = resolveTaskCommand(task).installPlan;
+  const manifestOptions = options.manifest ?? {};
+  const graphOptions = options.graph ?? {};
+  const digest = manifestOptions.runnerImageDigest ?? PRELINKED_RUNNER_DIGEST;
+  const seedKey =
+    manifestOptions.seedKey ??
+    computePnpmSeedKey({ root: workDir, trackedPatches: options.trackedPatches });
+  const filters = manifestOptions.filters ?? plan.filters;
+  const ignoreScripts = manifestOptions.ignoreScripts ?? plan.ignoreScripts;
+  const platform = manifestOptions.platform ?? process.platform;
+  const arch = manifestOptions.arch ?? process.arch;
+  const graphKey =
+    graphOptions.graphKey ??
+    computePrelinkedGraphKey({
+      root: workDir,
+      trackedPatches: options.trackedPatches,
+      seedKey,
+      filters: graphOptions.filters ?? filters,
+      ignoreScripts: graphOptions.ignoreScripts ?? ignoreScripts,
+      runnerImageDigest: graphOptions.runnerImageDigest ?? digest,
+      platform: graphOptions.platform ?? platform,
+      arch: graphOptions.arch ?? arch,
+    });
+  return {
+    version: 1,
+    graphKey,
+    seedKey,
+    filters,
+    ignoreScripts,
+    platform,
+    arch,
+    runnerImageDigest: digest,
+    workspaceDirs: manifestOptions.workspaceDirs ?? workspaceDirs(workDir),
+    linkedWorkspaceDirs:
+      manifestOptions.linkedWorkspaceDirs ??
+      manifestOptions.workspaceDirs ??
+      workspaceDirs(workDir),
+  };
+}
+
+async function runPrelinkedInstallCase(options) {
+  const workDir = makePrelinkedFixture(options.name, options.fixtureOptions ?? {});
+  const logPath = join(workDir, 'pnpm.log');
+  const task = options.task ?? installTask({ kind: 'format-check' });
+  let payload = buildPrelinkedPayload(workDir, {
+    task,
+    manifest: options.manifest,
+    graph: options.graph,
+    trackedPatches: options.trackedPatches,
+  });
+  if (options.mutateManifest) payload = options.mutateManifest({ ...payload });
+  const manifestPath = join(rootDir, `${options.name}-manifest.json`);
+  if (options.rawManifest === undefined) {
+    writeFileSync(manifestPath, `${JSON.stringify(payload)}\n`);
+  } else {
+    writeFileSync(manifestPath, options.rawManifest);
+  }
+  if (options.afterManifest) options.afterManifest({ workDir, payload, manifestPath });
+  const envManifest = options.envManifest ?? manifestPath;
+  const result = await withPrelinkedEnv(
+    envManifest,
+    options.envDigest ?? PRELINKED_RUNNER_DIGEST,
+    () => executeTask(task, { cwd: workDir, stream: false })
+  );
+  const entries = readPnpmLog(logPath);
+  return {
+    workDir,
+    result,
+    entries,
+    installEntries: entries.filter(entry => entry.kind === 'install'),
+  };
+}
+
+test('executeTask skips pnpm install on a verified prelinked manifest and restores ttsc plugins', async () => {
+  const cacheDir = join(rootDir, 'prelinked-plugin-cache');
+  mkdirSync(cacheDir, { recursive: true });
+  const workDir = makePrelinkedFixture('prelinked-hit');
+  const logPath = join(workDir, 'pnpm.log');
+  const pluginKey = computeTtscPluginKey(workDir);
+  mkdirSync(join(cacheDir, pluginKey, 'plugins'), { recursive: true });
+  writeFileSync(join(cacheDir, pluginKey, '.ready'), '');
+  writeFileSync(join(cacheDir, pluginKey, 'plugins', 'marker.txt'), 'prelinked\n');
+  const task = installTask({ kind: 'format-check' });
+  const manifestPath = join(rootDir, 'prelinked-hit-manifest.json');
+  const payload = buildPrelinkedPayload(workDir, { task });
+  assert.deepEqual(validatePrelinkedDepsManifest(payload), payload);
+  writeFileSync(manifestPath, `${JSON.stringify(payload)}\n`);
+  const captured = await captureStderr(() =>
+    withPluginCacheEnv(cacheDir, () =>
+      withPrelinkedEnv(manifestPath, PRELINKED_RUNNER_DIGEST, () =>
+        executeTask(task, { cwd: workDir, stream: false })
+      )
+    )
+  );
+  const { result } = captured;
+  assert.equal(result.status, 'success');
+  assert.equal(result.installMode, 'prelinked-hit');
+  assert.equal(result.installMs, 0);
+  assert.ok(
+    result.outputTail.includes('restored:prelinked'),
+    'ttsc plugins restore before the task runs'
+  );
+  assert.ok(result.outputTail.includes('consumer-ran'), 'the real consumer task runs');
+  assert.ok(
+    result.outputTail.includes('verify-env:false'),
+    'post-hit steps disable pnpm verify-deps-before-run'
+  );
+  const entries = readPnpmLog(logPath);
+  assert.deepEqual(
+    entries.filter(entry => entry.kind === 'install'),
+    [],
+    'the prelinked hit never launches pnpm install'
+  );
+  assert.ok(
+    entries.some(entry => entry.kind === 'other' && entry.args[0] === 'run'),
+    'the consumer pnpm run still executes'
+  );
+  const diagnosticLine = captured.stderr
+    .split('\n')
+    .find(line => line.startsWith('kwf-task: install '));
+  assert.ok(diagnosticLine, 'emits an install diagnostic record');
+  assert.ok(diagnosticLine.length < 1024, 'the diagnostic record stays bounded');
+  const diagnostic = JSON.parse(diagnosticLine.slice('kwf-task: install '.length));
+  assert.equal(diagnostic.installMode, 'prelinked-hit');
+  assert.equal(diagnostic.installMs, 0);
+  assert.equal(diagnostic.taskKey, 'ci/install-scope');
+
+  const cliResultPath = join(rootDir, 'prelinked-hit-cli-result.json');
+  const cliRun = spawnSync(process.execPath, [taskScript, '--result-out', cliResultPath], {
+    cwd: workDir,
+    encoding: 'utf8',
+    input: JSON.stringify({
+      version: 1,
+      taskKey: 'ci/prelinked-hit-cli',
+      suite: 'ci',
+      profile: 'normal',
+      input: { kind: 'format-check' },
+    }),
+    env: {
+      ...process.env,
+      KWF_PRELINKED_DEPS_MANIFEST: manifestPath,
+      KWF_RUNNER_IMAGE_DIGEST: PRELINKED_RUNNER_DIGEST,
+      KWF_TTSC_PLUGIN_CACHE_DIR: cacheDir,
+    },
+  });
+  assert.equal(cliRun.status, 0, cliRun.stderr);
+  const cliResult = JSON.parse(readFileSync(cliResultPath, 'utf8'));
+  assertStrictResultKeys(cliResult, 'prelinked-hit CLI result-out');
+  assert.equal(cliResult.status, 'success');
+  assert.equal(Object.hasOwn(cliResult, 'installMode'), false);
+  assert.equal(Object.hasOwn(cliResult, 'installMs'), false);
+  assert.ok(cliResult.outputTail.includes('restored:prelinked'));
+  assert.match(cliRun.stderr, /"installMode":"prelinked-hit"/);
+});
+
+test('executeTask falls back to pnpm install when any prelinked manifest identity field mismatches', async () => {
+  const cases = [
+    {
+      name: 'prelinked-lockfile-changed',
+      afterManifest: ({ workDir }) => {
+        writeFileSync(
+          join(workDir, 'pnpm-lock.yaml'),
+          `${readFileSync(join(workDir, 'pnpm-lock.yaml'), 'utf8')}# lockfile change\n`
+        );
+      },
+    },
+    {
+      name: 'prelinked-seedkey-field',
+      mutateManifest: payload => ({ ...payload, seedKey: '0'.repeat(64) }),
+    },
+    {
+      name: 'prelinked-tracked-patch',
+      fixtureOptions: { patches: true },
+      afterManifest: ({ workDir }) => {
+        writeFileSync(join(workDir, 'patches/fix.patch'), 'diff --git a/y b/y\n');
+      },
+    },
+    {
+      name: 'prelinked-filter-order',
+      fixtureOptions: { kind: 'ci-wiring-shard' },
+      task: installTask({ kind: 'ci-wiring-shard', shard: 1, total: 12 }),
+      manifest: {
+        filters: ['kilocode-monorepo', '@kilocode/env-config', 'cloudflare-usage-ingest'],
+      },
+    },
+    {
+      name: 'prelinked-ignore-scripts',
+      manifest: { ignoreScripts: false },
+      graph: { ignoreScripts: false },
+    },
+    {
+      name: 'prelinked-arch',
+      manifest: { arch: process.arch === 'arm64' ? 'x64' : 'arm64' },
+    },
+    {
+      name: 'prelinked-runner-digest',
+      manifest: { runnerImageDigest: `sha256:${'b'.repeat(64)}` },
+    },
+    {
+      name: 'prelinked-corrupt-manifest',
+      rawManifest: '{"version":1,"graphKey":',
+    },
+    {
+      name: 'prelinked-missing-manifest',
+      envManifest: join(rootDir, 'absent-prelinked-manifest.json'),
+    },
+    {
+      name: 'prelinked-unknown-field',
+      mutateManifest: payload => ({ ...payload, unexpected: true }),
+    },
+    {
+      name: 'prelinked-root-modules-symlink',
+      afterManifest: ({ workDir }) => {
+        renameSync(join(workDir, 'node_modules'), join(workDir, 'node_modules-real'));
+        symlinkSync('node_modules-real', join(workDir, 'node_modules'));
+      },
+    },
+    {
+      name: 'prelinked-workspace-modules-missing',
+      afterManifest: ({ workDir }) => {
+        rmSync(join(workDir, 'packages/lib/node_modules'), { recursive: true });
+      },
+    },
+  ];
+  for (const scenario of cases) {
+    const outcome = await runPrelinkedInstallCase(scenario);
+    assert.equal(
+      outcome.result.status,
+      'success',
+      `${scenario.name} consumer succeeds after fallback`
+    );
+    assert.equal(outcome.installEntries.length, 1, `${scenario.name} launches pnpm install once`);
+    assert.notEqual(
+      outcome.result.installMode,
+      'prelinked-hit',
+      `${scenario.name} records an install mode`
+    );
+    assert.equal(outcome.result.installMode, 'seedless', `${scenario.name} uses the seedless mode`);
+    assert.ok(
+      Number.isFinite(outcome.result.installMs) && outcome.result.installMs >= 0,
+      `${scenario.name} records install duration`
+    );
+    assert.ok(
+      outcome.installEntries[0].args.includes('--frozen-lockfile'),
+      `${scenario.name} uses the frozen install arguments`
+    );
+  }
+});
+
+test('executeTask always installs for scripts-enabled tasks despite an exact prelinked manifest', async () => {
+  const task = installTask({ kind: 'harness-sdk' });
+  const outcome = await runPrelinkedInstallCase({
+    name: 'prelinked-scripts-enabled',
+    task,
+  });
+  assert.equal(outcome.result.status, 'success');
+  assert.equal(outcome.installEntries.length, 1, 'scripts-enabled task installs');
+  assert.equal(outcome.result.installMode, 'seedless');
+  assert.ok(
+    !outcome.installEntries[0].args.includes('--ignore-scripts'),
+    'scripts-enabled install keeps scripts'
+  );
+  const installLog = outcome.entries.find(entry => entry.kind === 'install');
+  assert.ok(installLog.args.includes('--filter'));
+});
+
+test('executeTask measures monotonic install time across seeded, fallback, and seedless modes', async () => {
+  const seed = writeValidSeed(join(rootDir, 'install-timing-seed'));
+  const runScenario = async ({ name, seedPath, failOffline = false }) => {
+    const workDir = join(rootDir, name);
+    mkdirSync(workDir, { recursive: true });
+    writeFileSync(
+      join(workDir, 'package.json'),
+      `${JSON.stringify(
+        {
+          name: `${name}-fixture`,
+          private: true,
+          scripts: { 'format:check': 'node ok.js' },
+        },
+        null,
+        2
+      )}\n`
+    );
+    writeFileSync(join(workDir, 'ok.js'), "console.log('installed ok');\n");
+    const logPath = join(workDir, 'pnpm.log');
+    writePnpmRecorder(workDir, logPath, { installDelayMs: 15, failOffline });
+    const execute = () =>
+      executeTask(installTask({ kind: 'format-check' }), { cwd: workDir, stream: false });
+    const captured = await captureStderr(() =>
+      seedPath ? withSeedEnv(seedPath.manifestPath, seedPath.storeDir, execute) : execute()
+    );
+    return { ...captured, logPath };
+  };
+  const seeded = await runScenario({
+    name: 'install-timing-seeded',
+    seedPath: { manifestPath: seed.manifestPath, storeDir: seed.storeDir },
+  });
+  assert.equal(seeded.result.status, 'success');
+  assert.equal(seeded.result.installMode, 'seeded-offline');
+  assert.ok(seeded.result.installMs >= 10, `seeded install duration ${seeded.result.installMs}`);
+  const seededEntries = readPnpmLog(seeded.logPath).filter(entry => entry.kind === 'install');
+  assert.equal(seededEntries.length, 1);
+  assert.ok(seededEntries[0].args.includes('--offline'));
+  const seededDiagnostic = seeded.stderr
+    .split('\n')
+    .find(line => line.startsWith('kwf-task: install '));
+  assert.ok(seededDiagnostic);
+  const seededRecord = JSON.parse(seededDiagnostic.slice('kwf-task: install '.length));
+  assert.equal(seededRecord.installMode, 'seeded-offline');
+  assert.equal(seededRecord.installMs, seeded.result.installMs);
+
+  const fallback = await runScenario({
+    name: 'install-timing-fallback',
+    seedPath: { manifestPath: seed.manifestPath, storeDir: seed.storeDir },
+    failOffline: true,
+  });
+  assert.equal(fallback.result.status, 'success');
+  assert.equal(fallback.result.installMode, 'offline-fallback');
+  assert.ok(
+    fallback.result.installMs >= 20,
+    `fallback install duration ${fallback.result.installMs}`
+  );
+  const fallbackEntries = readPnpmLog(fallback.logPath).filter(entry => entry.kind === 'install');
+  assert.equal(fallbackEntries.length, 2);
+  assert.ok(fallbackEntries[0].args.includes('--offline'));
+  assert.ok(!fallbackEntries[1].args.includes('--offline'));
+
+  const offlineEnvironment = {
+    manifest: process.env.KWF_SEED_MANIFEST_PATH,
+    store: process.env.KWF_SEED_STORE_DIR,
+  };
+  process.env.KWF_SEED_MANIFEST_PATH = join(rootDir, 'absent-seed', 'manifest.json');
+  process.env.KWF_SEED_STORE_DIR = join(rootDir, 'absent-seed', 'store');
+  let seedless;
+  try {
+    seedless = await runScenario({ name: 'install-timing-seedless' });
+  } finally {
+    if (offlineEnvironment.manifest === undefined) delete process.env.KWF_SEED_MANIFEST_PATH;
+    else process.env.KWF_SEED_MANIFEST_PATH = offlineEnvironment.manifest;
+    if (offlineEnvironment.store === undefined) delete process.env.KWF_SEED_STORE_DIR;
+    else process.env.KWF_SEED_STORE_DIR = offlineEnvironment.store;
+  }
+  assert.equal(seedless.result.status, 'success');
+  assert.equal(seedless.result.installMode, 'seedless');
+  assert.ok(
+    seedless.result.installMs >= 10,
+    `seedless install duration ${seedless.result.installMs}`
+  );
+  const seedlessEntries = readPnpmLog(seedless.logPath).filter(entry => entry.kind === 'install');
+  assert.equal(seedlessEntries.length, 1);
+  assert.ok(!seedlessEntries[0].args.includes('--offline'));
+  assert.ok(!seedlessEntries[0].args.some(arg => arg.startsWith('--config.store-dir=')));
+});
+
+const PREWARM_SCRIPT = join(repoRoot, 'scripts/ci/kwf-prewarm-dependencies.mjs');
+
+function makePrewarmFixture(name, options = {}) {
+  const srcRoot = join(rootDir, name);
+  mkdirSync(join(srcRoot, 'packages/a/src'), { recursive: true });
+  mkdirSync(join(srcRoot, 'patches'), { recursive: true });
+  writeFileSync(
+    join(srcRoot, 'package.json'),
+    `${JSON.stringify(
+      {
+        name: `${options.packageName ?? name}-fixture`,
+        private: true,
+        packageManager: 'pnpm@11.1.2',
+        scripts: { 'test:scripts': 'node consumer.js' },
+      },
+      null,
+      2
+    )}\n`
+  );
+  writeFileSync(join(srcRoot, '.nvmrc'), '24.24.0\n');
+  writeFileSync(join(srcRoot, 'pnpm-workspace.yaml'), "packages:\n  - 'packages/*'\n");
+  writeFileSync(join(srcRoot, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\n");
+  writeFileSync(join(srcRoot, 'packages/a/package.json'), '{"name":"@fixture/a","private":true}\n');
+  writeFileSync(join(srcRoot, 'packages/a/src/index.js'), 'export const source = true;\n');
+  writeFileSync(join(srcRoot, 'consumer.js'), "console.log('consumer-ran');\n");
+  writeFileSync(join(srcRoot, 'source.txt'), 'source must not be extracted\n');
+  writeFileSync(join(srcRoot, 'patches/fix.patch'), 'diff --git a/x b/x\n');
+  mkdirSync(join(srcRoot, 'scripts'), { recursive: true });
+  writeFileSync(
+    join(srcRoot, 'scripts/ci-wiring-suites.mjs'),
+    "console.log('wiring-consumer-ran');\n"
+  );
+  if (options.extraWorkspace) {
+    mkdirSync(join(srcRoot, 'packages/b/src'), { recursive: true });
+    writeFileSync(
+      join(srcRoot, 'packages/b/package.json'),
+      '{"name":"@fixture/b","private":true}\n'
+    );
+    writeFileSync(join(srcRoot, 'packages/b/src/index.js'), 'export const extra = true;\n');
+  }
+  const patchesFile = join(rootDir, `${name}-patches.json`);
+  writeFileSync(patchesFile, JSON.stringify(['patches/fix.patch']));
+  return { srcRoot, patchesFile };
+}
+
+function writePrewarmPnpm(binDir, options = {}) {
+  writeExecutable(
+    join(binDir, 'pnpm'),
+    `#!${process.execPath}
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+const log = process.env.FAKE_PREWARM_LOG;
+if (log) {
+  fs.appendFileSync(
+    log,
+    JSON.stringify({ kind: args[0] === 'install' ? 'install' : 'other', args }) + '\\n'
+  );
+}
+if (args[0] !== 'install') process.exit(0);
+const root = process.cwd();
+const write = (rel, body) => {
+  const target = path.join(root, rel);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, body);
+};
+write('node_modules/.modules.yaml', 'hoistedDependencies: {}\\n');
+write('node_modules/.pnpm/lock.yaml', "lockfileVersion: '9.0'\\n");
+write('node_modules/.bin/tool', '#!/bin/sh\\nexit 0\\n');
+fs.chmodSync(path.join(root, 'node_modules/.bin/tool'), 0o755);
+write('node_modules/@fixture/plain.js', 'module.exports = 1;\\n');
+write('node_modules/fixture-load/index.js', "module.exports = 'loaded-from-extracted-tree';\\n");
+try {
+  fs.symlinkSync('../../packages/a', path.join(root, 'node_modules/@fixture/a'));
+} catch (error) {
+  if (!error || error.code !== 'EEXIST') throw error;
+}
+write('packages/a/node_modules/dep/index.js', "module.exports = 'loaded-workspace-dep';\\n");
+${
+  options.escapeOutside
+    ? `fs.mkdirSync(path.join(root, 'node_modules/p'), { recursive: true });
+fs.symlinkSync('../..', path.join(root, 'node_modules/p/net'));
+fs.symlinkSync('net/../${options.escapeOutside}', path.join(root, 'node_modules/p/link'));`
+    : ''
+}
+process.exit(0);
+`
+  );
+}
+
+function runPrewarmCli(binDir, args, envExtra) {
+  return spawnSync(process.execPath, [PREWARM_SCRIPT, ...args], {
+    cwd: rootDir,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      ...envExtra,
+      PATH: `${binDir}:${process.env.PATH ?? ''}`,
+    },
+  });
+}
+
+test('kwf-prewarm-dependencies extracts only dependency trees and emits manifests accepted by kwf-task', async () => {
+  const seed = writeValidSeed(join(rootDir, 'prewarm-seed'));
+  const binDir = join(rootDir, 'prewarm-fake-bin');
+  writePrewarmPnpm(binDir);
+  const storeArg = `--config.store-dir=${seed.storeDir}`;
+  const fullFixture = makePrewarmFixture('prewarm-src-full', { packageName: 'prewarm-src' });
+  assert.equal(existsSync(join(fullFixture.srcRoot, 'node_modules')), false);
+  const fullOut = join(rootDir, 'prewarm-out-full');
+  const fullLog = join(rootDir, 'prewarm-full-install.log');
+  const fullRun = runPrewarmCli(
+    binDir,
+    [
+      `--root=${fullFixture.srcRoot}`,
+      '--graph=full-static',
+      `--out-dir=${fullOut}`,
+      `--runner-image-digest=${PRELINKED_RUNNER_DIGEST}`,
+      `--tracked-patches-file=${fullFixture.patchesFile}`,
+      `--seed-manifest=${seed.manifestPath}`,
+      `--seed-store=${seed.storeDir}`,
+    ],
+    { FAKE_PREWARM_LOG: fullLog }
+  );
+  assert.equal(fullRun.status, 0, fullRun.stderr || fullRun.stdout);
+  const fullInvocations = readPnpmLog(fullLog);
+  assert.deepEqual(fullInvocations[0].args, [
+    'install',
+    '--frozen-lockfile',
+    '--ignore-scripts',
+    storeArg,
+    '--offline',
+    '--prefer-offline',
+  ]);
+  const fullManifest = validatePrelinkedDepsManifest(
+    JSON.parse(readFileSync(join(fullOut, 'manifest.json'), 'utf8'))
+  );
+  assert.equal(fullManifest.version, 1);
+  assert.deepEqual(fullManifest.filters, []);
+  assert.equal(fullManifest.ignoreScripts, true);
+  assert.equal(fullManifest.runnerImageDigest, PRELINKED_RUNNER_DIGEST);
+  assert.equal(fullManifest.platform, process.platform);
+  assert.equal(fullManifest.arch, process.arch);
+  assert.deepEqual(fullManifest.workspaceDirs, ['packages/a']);
+  assert.deepEqual(fullManifest.linkedWorkspaceDirs, ['packages/a']);
+  assert.equal(
+    fullManifest.seedKey,
+    computePnpmSeedKey({
+      root: fullFixture.srcRoot,
+      trackedPatches: ['patches/fix.patch'],
+    })
+  );
+  assert.match(fullManifest.graphKey, /^[0-9a-f]{64}$/);
+  assert.deepEqual(readdirSync(fullOut).sort(), ['manifest.json', 'node_modules', 'packages']);
+  assert.equal(existsSync(join(fullOut, 'node_modules/.modules.yaml')), true);
+  assert.equal(existsSync(join(fullOut, 'node_modules/.pnpm/lock.yaml')), true);
+  assert.equal(existsSync(join(fullOut, 'node_modules/.bin/tool')), true);
+  assert.equal(existsSync(join(fullOut, 'node_modules/@fixture/plain.js')), true);
+  assert.equal(existsSync(join(fullOut, 'node_modules/fixture-load/index.js')), true);
+  assert.equal(existsSync(join(fullOut, 'packages/a/node_modules/dep/index.js')), true);
+  const linkPath = join(fullOut, 'node_modules/@fixture/a');
+  assert.equal(lstatSync(linkPath).isSymbolicLink(), true);
+  assert.equal(readlinkSync(linkPath), '../../packages/a');
+  for (const sourcePath of [
+    'package.json',
+    'consumer.js',
+    'source.txt',
+    'patches/fix.patch',
+    'packages/a/package.json',
+    'packages/a/src/index.js',
+  ]) {
+    assert.equal(
+      existsSync(join(fullOut, sourcePath)),
+      false,
+      `source file is not extracted: ${sourcePath}`
+    );
+  }
+
+  const wiringFixture = makePrewarmFixture('prewarm-src-wiring', {
+    packageName: 'prewarm-src',
+  });
+  assert.equal(existsSync(join(wiringFixture.srcRoot, 'node_modules')), false);
+  const wiringOut = join(rootDir, 'prewarm-out-wiring');
+  const wiringLog = join(rootDir, 'prewarm-wiring-install.log');
+  const wiringRun = runPrewarmCli(
+    binDir,
+    [
+      `--root=${wiringFixture.srcRoot}`,
+      '--graph=wiring',
+      `--out-dir=${wiringOut}`,
+      `--runner-image-digest=${PRELINKED_RUNNER_DIGEST}`,
+      `--tracked-patches-file=${wiringFixture.patchesFile}`,
+      `--seed-manifest=${seed.manifestPath}`,
+      `--seed-store=${seed.storeDir}`,
+    ],
+    { FAKE_PREWARM_LOG: wiringLog }
+  );
+  assert.equal(wiringRun.status, 0, wiringRun.stderr || wiringRun.stdout);
+  const wiringInvocations = readPnpmLog(wiringLog);
+  assert.deepEqual(wiringInvocations[0].args, [
+    'install',
+    '--frozen-lockfile',
+    '--ignore-scripts',
+    '--filter',
+    'cloudflare-usage-ingest',
+    '--filter',
+    '@kilocode/env-config',
+    '--filter',
+    'kilocode-monorepo',
+    storeArg,
+    '--offline',
+    '--prefer-offline',
+  ]);
+  const wiringManifest = validatePrelinkedDepsManifest(
+    JSON.parse(readFileSync(join(wiringOut, 'manifest.json'), 'utf8'))
+  );
+  assert.deepEqual(wiringManifest.filters, [
+    'cloudflare-usage-ingest',
+    '@kilocode/env-config',
+    'kilocode-monorepo',
+  ]);
+  assert.deepEqual(wiringManifest.linkedWorkspaceDirs, ['packages/a']);
+  assert.equal(wiringManifest.seedKey, fullManifest.seedKey);
+  assert.notEqual(wiringManifest.graphKey, fullManifest.graphKey);
+
+  const consumerFixture = makePrewarmFixture('prewarm-src-consumer', {
+    packageName: 'prewarm-src',
+  });
+  assert.equal(
+    existsSync(join(consumerFixture.srcRoot, 'node_modules')),
+    false,
+    'the consumer checkout never ran pnpm install'
+  );
+  cpSync(join(fullOut, 'node_modules'), join(consumerFixture.srcRoot, 'node_modules'), {
+    recursive: true,
+    verbatimSymlinks: true,
+  });
+  cpSync(
+    join(fullOut, 'packages/a/node_modules'),
+    join(consumerFixture.srcRoot, 'packages/a/node_modules'),
+    {
+      recursive: true,
+      verbatimSymlinks: true,
+    }
+  );
+  copyFileSync(join(fullOut, 'manifest.json'), join(consumerFixture.srcRoot, 'manifest.json'));
+  writeFileSync(
+    join(consumerFixture.srcRoot, 'consumer.js'),
+    [
+      "console.log(require('fixture-load'));",
+      "console.log(require('./packages/a/node_modules/dep/index.js'));",
+      'console.log(`verify-env:${String(process.env.pnpm_config_verify_deps_before_run)}`);',
+      "console.log('consumer-ran');",
+      '',
+    ].join('\n')
+  );
+  execFileSync('git', ['init', '--quiet'], { cwd: consumerFixture.srcRoot });
+  execFileSync('git', ['add', 'patches/fix.patch'], { cwd: consumerFixture.srcRoot });
+  const taskLog = join(rootDir, 'prewarm-task-pnpm.log');
+  writePnpmRecorder(consumerFixture.srcRoot, taskLog);
+  const task = installTask({ kind: 'test-scripts-shard', shard: 1, total: 4 });
+  const hit = await withPrelinkedEnv(
+    join(consumerFixture.srcRoot, 'manifest.json'),
+    PRELINKED_RUNNER_DIGEST,
+    () => executeTask(task, { cwd: consumerFixture.srcRoot, stream: false })
+  );
+  assert.equal(hit.status, 'success');
+  assert.equal(hit.installMode, 'prelinked-hit');
+  assert.equal(hit.installMs, 0);
+  assert.ok(
+    hit.outputTail.includes('loaded-from-extracted-tree'),
+    'the consumer loads root dependencies from the extracted tree'
+  );
+  assert.ok(
+    hit.outputTail.includes('loaded-workspace-dep'),
+    'the consumer loads workspace dependencies from the extracted tree'
+  );
+  assert.ok(hit.outputTail.includes('verify-env:false'));
+  assert.ok(hit.outputTail.includes('consumer-ran'));
+  assert.deepEqual(
+    readPnpmLog(taskLog).filter(entry => entry.kind === 'install'),
+    [],
+    'prewarm manifest accepted by kwf-task skips install'
+  );
+
+  const wiringTaskLog = join(rootDir, 'prewarm-wiring-task-pnpm.log');
+  writePnpmRecorder(consumerFixture.srcRoot, wiringTaskLog);
+  const crossGraph = await withPrelinkedEnv(
+    join(wiringOut, 'manifest.json'),
+    PRELINKED_RUNNER_DIGEST,
+    () => executeTask(task, { cwd: consumerFixture.srcRoot, stream: false })
+  );
+  assert.equal(crossGraph.status, 'success');
+  assert.equal(crossGraph.installMode, 'seedless');
+  assert.equal(
+    readPnpmLog(wiringTaskLog).filter(entry => entry.kind === 'install').length,
+    1,
+    'a wiring graph never substitutes for a full-static graph'
+  );
+});
+
+test('kwf-prewarm-dependencies wiring manifest hits with unselected workspaces lacking node_modules', async () => {
+  const seed = writeValidSeed(join(rootDir, 'prewarm-wiring-seed'));
+  const binDir = join(rootDir, 'prewarm-wiring-bin');
+  writePrewarmPnpm(binDir);
+  const prewarmFixture = makePrewarmFixture('prewarm-wiring-src', {
+    packageName: 'prewarm-wiring',
+    extraWorkspace: true,
+  });
+  assert.equal(existsSync(join(prewarmFixture.srcRoot, 'packages/b/node_modules')), false);
+  const outDir = join(rootDir, 'prewarm-wiring-roundtrip-out');
+  const logPath = join(rootDir, 'prewarm-wiring-roundtrip-install.log');
+  const result = runPrewarmCli(
+    binDir,
+    [
+      `--root=${prewarmFixture.srcRoot}`,
+      '--graph=wiring',
+      `--out-dir=${outDir}`,
+      `--runner-image-digest=${PRELINKED_RUNNER_DIGEST}`,
+      `--tracked-patches-file=${prewarmFixture.patchesFile}`,
+      `--seed-manifest=${seed.manifestPath}`,
+      `--seed-store=${seed.storeDir}`,
+    ],
+    { FAKE_PREWARM_LOG: logPath }
+  );
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  const manifest = validatePrelinkedDepsManifest(
+    JSON.parse(readFileSync(join(outDir, 'manifest.json'), 'utf8'))
+  );
+  assert.deepEqual(manifest.workspaceDirs, ['packages/a', 'packages/b']);
+  assert.deepEqual(manifest.linkedWorkspaceDirs, ['packages/a']);
+  assert.equal(existsSync(join(outDir, 'packages/a/node_modules/dep/index.js')), true);
+  assert.equal(existsSync(join(outDir, 'packages/b/node_modules')), false);
+
+  const consumer = makePrewarmFixture('prewarm-wiring-consumer', {
+    packageName: 'prewarm-wiring',
+    extraWorkspace: true,
+  });
+  assert.equal(existsSync(join(consumer.srcRoot, 'node_modules')), false);
+  assert.equal(existsSync(join(consumer.srcRoot, 'packages/b/node_modules')), false);
+  cpSync(join(outDir, 'node_modules'), join(consumer.srcRoot, 'node_modules'), {
+    recursive: true,
+    verbatimSymlinks: true,
+  });
+  cpSync(
+    join(outDir, 'packages/a/node_modules'),
+    join(consumer.srcRoot, 'packages/a/node_modules'),
+    { recursive: true, verbatimSymlinks: true }
+  );
+  copyFileSync(join(outDir, 'manifest.json'), join(consumer.srcRoot, 'manifest.json'));
+  execFileSync('git', ['init', '--quiet'], { cwd: consumer.srcRoot });
+  execFileSync('git', ['add', 'patches/fix.patch'], { cwd: consumer.srcRoot });
+  const taskLog = join(rootDir, 'prewarm-wiring-task.log');
+  writePnpmRecorder(consumer.srcRoot, taskLog);
+  const task = installTask({ kind: 'ci-wiring-shard', shard: 1, total: 12 });
+  const hit = await withPrelinkedEnv(
+    join(consumer.srcRoot, 'manifest.json'),
+    PRELINKED_RUNNER_DIGEST,
+    () => executeTask(task, { cwd: consumer.srcRoot, stream: false })
+  );
+  assert.equal(hit.status, 'success');
+  assert.equal(hit.installMode, 'prelinked-hit');
+  assert.equal(hit.installMs, 0);
+  assert.ok(hit.outputTail.includes('wiring-consumer-ran'));
+  assert.deepEqual(
+    readPnpmLog(taskLog).filter(entry => entry.kind === 'install'),
+    [],
+    'wiring prelinked hit skips pnpm install'
+  );
+  assert.equal(existsSync(join(consumer.srcRoot, 'packages/b/node_modules')), false);
+});
+
+test('kwf-prewarm-dependencies rejects pnpm hooks and unkeyed local dependencies', () => {
+  const seed = writeValidSeed(join(rootDir, 'prewarm-reject-seed'));
+  const binDir = join(rootDir, 'prewarm-reject-bin');
+  writePrewarmPnpm(binDir);
+  const runRejectCase = (name, mutate) => {
+    const { srcRoot, patchesFile } = makePrewarmFixture(name);
+    mutate(srcRoot);
+    const logPath = join(rootDir, `${name}-install.log`);
+    const outDir = join(rootDir, `${name}-out`);
+    const result = runPrewarmCli(
+      binDir,
+      [
+        `--root=${srcRoot}`,
+        '--graph=full-static',
+        `--out-dir=${outDir}`,
+        `--runner-image-digest=${PRELINKED_RUNNER_DIGEST}`,
+        `--tracked-patches-file=${patchesFile}`,
+        `--seed-manifest=${seed.manifestPath}`,
+        `--seed-store=${seed.storeDir}`,
+      ],
+      { FAKE_PREWARM_LOG: logPath }
+    );
+    return { result, logPath, outDir };
+  };
+  const rejectWorkspaceExtra = (name, extra, pattern) => {
+    const outcome = runRejectCase(name, srcRoot => {
+      writeFileSync(join(srcRoot, 'pnpm-workspace.yaml'), `packages:\n  - 'packages/*'\n${extra}`);
+    });
+    assert.notEqual(outcome.result.status, 0, `${name} rejects the workspace config`);
+    assert.match(outcome.result.stderr, pattern, `${name} reports the rejection reason`);
+    assert.equal(existsSync(outcome.logPath), false, `${name} never runs pnpm`);
+    assert.equal(existsSync(outcome.outDir), false, `${name} writes no graph`);
+  };
+  const hook = runRejectCase('prewarm-reject-hook', srcRoot => {
+    writeFileSync(join(srcRoot, '.pnpmfile.cjs'), 'module.exports = {};\n');
+  });
+  assert.notEqual(hook.result.status, 0);
+  assert.match(hook.result.stderr, /pnpm hook/);
+  assert.equal(existsSync(hook.logPath), false, 'rejected hook never runs pnpm');
+  assert.equal(existsSync(hook.outDir), false);
+
+  const local = runRejectCase('prewarm-reject-local', srcRoot => {
+    writeFileSync(
+      join(srcRoot, 'package.json'),
+      `${JSON.stringify(
+        {
+          name: 'prewarm-reject-local-fixture',
+          private: true,
+          packageManager: 'pnpm@11.1.2',
+          dependencies: { local: 'file:../local-dep' },
+        },
+        null,
+        2
+      )}\n`
+    );
+  });
+  assert.notEqual(local.result.status, 0);
+  assert.match(local.result.stderr, /unkeyed local dependency/);
+  assert.equal(existsSync(local.logPath), false, 'rejected local dependency never runs pnpm');
+  assert.equal(existsSync(local.outDir), false);
+
+  rejectWorkspaceExtra(
+    'prewarm-reject-yaml-file',
+    "catalog:\n  local-dep: 'file:../vendor/dep.tgz'\n",
+    /unkeyed local dependency/
+  );
+  rejectWorkspaceExtra(
+    'prewarm-reject-yaml-link',
+    'overrides:\n  linked-dep: "link:../linked"\n',
+    /unkeyed local dependency/
+  );
+  rejectWorkspaceExtra(
+    'prewarm-reject-yaml-portal',
+    'overrides:\n  portal-dep: "portal:../portal"\n',
+    /unkeyed local dependency/
+  );
+  rejectWorkspaceExtra(
+    'prewarm-reject-yaml-relative',
+    'catalog:\n  tarball-dep: ./vendor/x.tgz\n',
+    /unkeyed local dependency/
+  );
+  rejectWorkspaceExtra(
+    'prewarm-reject-yaml-absolute',
+    'catalog:\n  absolute-dep: /abs/path\n',
+    /unkeyed local dependency/
+  );
+  rejectWorkspaceExtra(
+    'prewarm-reject-yaml-quoted-hook',
+    "'pnpmfile': ./hook.cjs\n",
+    /pnpm hook configuration/
+  );
+  rejectWorkspaceExtra(
+    'prewarm-reject-yaml-global-pnpmfile',
+    'globalPnpmfile: ./hook.cjs\n',
+    /pnpm hook configuration/
+  );
+  rejectWorkspaceExtra(
+    'prewarm-reject-yaml-flow',
+    "catalog: { flow-dep: 'file:../flow' }\n",
+    /unkeyed local dependency/
+  );
+  rejectWorkspaceExtra(
+    'prewarm-reject-yaml-flow-hook',
+    'settings: { globalPnpmfile: ./hook.cjs }\n',
+    /pnpm hook configuration/
+  );
+
+  const staleRoot = runRejectCase('prewarm-reject-stale-root', srcRoot => {
+    mkdirSync(join(srcRoot, 'node_modules'), { recursive: true });
+  });
+  assert.notEqual(staleRoot.result.status, 0);
+  assert.match(staleRoot.result.stderr, /existing node_modules/);
+  assert.equal(existsSync(staleRoot.logPath), false);
+  assert.equal(existsSync(staleRoot.outDir), false);
+
+  const staleWorkspace = runRejectCase('prewarm-reject-stale-workspace', srcRoot => {
+    mkdirSync(join(srcRoot, 'packages/a/node_modules'), { recursive: true });
+  });
+  assert.notEqual(staleWorkspace.result.status, 0);
+  assert.match(staleWorkspace.result.stderr, /existing node_modules/);
+  assert.equal(existsSync(staleWorkspace.logPath), false);
+  assert.equal(existsSync(staleWorkspace.outDir), false);
+
+  const symlinkWorkspace = runRejectCase('prewarm-reject-symlink-workspace', srcRoot => {
+    const outside = join(rootDir, 'prewarm-reject-symlink-workspace-outside');
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, 'package.json'), '{"name":"outside"}\n');
+    rmSync(join(srcRoot, 'packages/a'), { recursive: true, force: true });
+    symlinkSync(outside, join(srcRoot, 'packages/a'));
+    writeFileSync(join(srcRoot, 'pnpm-workspace.yaml'), "packages:\n  - 'packages/a'\n");
+  });
+  assert.notEqual(symlinkWorkspace.result.status, 0);
+  assert.match(symlinkWorkspace.result.stderr, /workspace directory must not contain symlinks/);
+  assert.equal(existsSync(symlinkWorkspace.logPath), false);
+  assert.equal(existsSync(symlinkWorkspace.outDir), false);
+});
+
+test('kwf-prewarm-dependencies resolves relative seed paths against the caller cwd', () => {
+  writeValidSeed(join(rootDir, 'prewarm-rel-seed'));
+  const { srcRoot, patchesFile } = makePrewarmFixture('prewarm-rel-src');
+  const binDir = join(rootDir, 'prewarm-rel-bin');
+  writePrewarmPnpm(binDir);
+  const logPath = join(rootDir, 'prewarm-rel-install.log');
+  const outDir = join(rootDir, 'prewarm-rel-out');
+  const result = runPrewarmCli(
+    binDir,
+    [
+      `--root=${srcRoot}`,
+      '--graph=full-static',
+      `--out-dir=${outDir}`,
+      `--runner-image-digest=${PRELINKED_RUNNER_DIGEST}`,
+      `--tracked-patches-file=${patchesFile}`,
+      '--seed-manifest=prewarm-rel-seed/manifest.json',
+      '--seed-store=prewarm-rel-seed/store',
+    ],
+    { FAKE_PREWARM_LOG: logPath }
+  );
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  const invocations = readPnpmLog(logPath);
+  assert.ok(
+    invocations[0].args.includes(
+      `--config.store-dir=${resolve(rootDir, 'prewarm-rel-seed/store')}`
+    ),
+    'pnpm receives an absolute store directory resolved from the caller cwd'
+  );
+});
+
+test('kwf-prewarm-dependencies rejects chained symlinks that escape the source root', () => {
+  const seed = writeValidSeed(join(rootDir, 'prewarm-escape-seed'));
+  const { srcRoot, patchesFile } = makePrewarmFixture('prewarm-escape-src', {
+    packageName: 'prewarm-escape',
+  });
+  mkdirSync(join(rootDir, 'prewarm-escape-outside'), { recursive: true });
+  const binDir = join(rootDir, 'prewarm-escape-bin');
+  writePrewarmPnpm(binDir, { escapeOutside: 'prewarm-escape-outside' });
+  const logPath = join(rootDir, 'prewarm-escape-install.log');
+  const outDir = join(rootDir, 'prewarm-escape-out');
+  const result = runPrewarmCli(
+    binDir,
+    [
+      `--root=${srcRoot}`,
+      '--graph=full-static',
+      `--out-dir=${outDir}`,
+      `--runner-image-digest=${PRELINKED_RUNNER_DIGEST}`,
+      `--tracked-patches-file=${patchesFile}`,
+      `--seed-manifest=${seed.manifestPath}`,
+      `--seed-store=${seed.storeDir}`,
+    ],
+    { FAKE_PREWARM_LOG: logPath }
+  );
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /symlink (escapes workspace|target is unavailable)/);
+});
+
+test('pnpm-workspace YAML parser fails closed on block scalars, anchors, tags, and bad escapes', () => {
+  const cases = [
+    [
+      '>- block scalar',
+      "packages:\n  - 'packages/*'\nsettings: >-\n  folded text\n",
+      /YAML block scalars are not supported/,
+    ],
+    [
+      '&a anchor',
+      "packages:\n  - 'packages/*'\ncatalog:\n  dep: &a 1.0.0\n",
+      /YAML anchors, aliases, and tags are not supported/,
+    ],
+    [
+      '!!str tag',
+      "packages:\n  - 'packages/*'\ncatalog:\n  dep: !!str 1.0.0\n",
+      /YAML anchors, aliases, and tags are not supported/,
+    ],
+    [
+      'non-JSON double-quoted escape',
+      'packages:\n  - \'packages/*\'\ncatalog:\n  dep: "\\x66ile:../x"\n',
+      /invalid escape in double-quoted YAML scalar/,
+    ],
+    [
+      'flow anchor',
+      "packages:\n  - 'packages/*'\ncatalog: { dep: &a 1.0.0 }\n",
+      /YAML anchors, aliases, and tags are not supported/,
+    ],
+    ['tab indentation', "packages:\n\t- 'packages/*'\n", /tabs are not valid YAML indentation/],
+  ];
+  for (const [name, text, pattern] of cases) {
+    assert.throws(() => assertSafePnpmWorkspaceYaml(text), pattern, name);
+  }
+  assert.doesNotThrow(() =>
+    assertSafePnpmWorkspaceYaml(readFileSync(join(repoRoot, 'pnpm-workspace.yaml'), 'utf8'))
+  );
+});
+
 test(
   'sessionMemberPids parses /proc stat entries, handles spaces/parens in comm, skips non-numeric/vanished, and respects excludePgrp',
   { skip: process.platform !== 'linux' },
@@ -5021,25 +6144,34 @@ test(
           `${pid} (${comm}) S 1 ${pgrp} ${session} 0 0 0\n`
         );
       };
-      // Session leader in pgrp 100
-      writeStat(100, 'node', 100, 100);
+      const leaderPid = process.pid + 1000;
+      const childPid = process.pid + 2000;
+      const otherPid = process.pid + 3000;
+      const vanishedPid = process.pid + 4000;
+      // Session leader in pgrp leaderPid
+      writeStat(leaderPid, 'node', leaderPid, leaderPid);
       // Descendant in same session, separate pgrp, with spaces and parentheses in comm
-      writeStat(200, 'pnpm (lifecycle) runner', 200, 100);
+      writeStat(childPid, 'pnpm (lifecycle) runner', childPid, leaderPid);
       // Process in a different session
-      writeStat(300, 'other', 300, 300);
+      writeStat(otherPid, 'other', otherPid, otherPid);
       // Current process should always be skipped
-      writeStat(process.pid, 'self', process.pid, 100);
+      writeStat(process.pid, 'self', process.pid, leaderPid);
       // Vanished process directory without a stat file
-      mkdirSync(join(procRoot, '400'));
+      mkdirSync(join(procRoot, String(vanishedPid)));
       // Non-numeric entry
       mkdirSync(join(procRoot, 'self'));
-      writeFileSync(join(procRoot, 'self', 'stat'), '0 (self) S 1 100 100 0 0 0\n');
+      writeFileSync(
+        join(procRoot, 'self', 'stat'),
+        `0 (self) S 1 ${leaderPid} ${leaderPid} 0 0 0\n`
+      );
 
       assert.deepEqual(
-        sessionMemberPids(100, procRoot).sort((a, b) => a - b),
-        [100, 200]
+        sessionMemberPids(leaderPid, procRoot).sort((a, b) => a - b),
+        [leaderPid, childPid]
       );
-      assert.deepEqual(sessionMemberPids(100, procRoot, { excludePgrp: 100 }), [200]);
+      assert.deepEqual(sessionMemberPids(leaderPid, procRoot, { excludePgrp: leaderPid }), [
+        childPid,
+      ]);
     } finally {
       rmSync(procRoot, { recursive: true, force: true });
     }

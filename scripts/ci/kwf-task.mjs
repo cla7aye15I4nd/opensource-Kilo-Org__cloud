@@ -24,7 +24,7 @@ import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 
-import { LINT_GROUPS, PACKAGE_TYPECHECK_GROUPS } from '../affected-workspaces.mjs';
+import { LINT_GROUPS, PACKAGE_TYPECHECK_GROUPS, workspaceDirs } from '../affected-workspaces.mjs';
 import { isMainModule } from '../validate.mjs';
 import { WIRING_SHARD_COUNT } from '../ci-wiring-suites.mjs';
 import {
@@ -52,6 +52,11 @@ import {
   commandFor,
   installFiltersFor,
 } from './pack-selected-tests.mjs';
+import {
+  computePnpmSeedKey,
+  computePrelinkedGraphKey,
+  validatePrelinkedDepsManifest,
+} from './pnpm-seed-key.mjs';
 import { isJestWorkspace, packedWorkerCap } from './run-packed-tests.mjs';
 
 const POLICY_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
@@ -109,6 +114,13 @@ const DEFAULT_SEED_MANIFEST_PATH = '/run/kwf-seed/manifest.json';
 const DEFAULT_SEED_STORE_DIR = '/run/kwf-seed/store';
 const TTSC_PLUGIN_CACHE_ENV = 'KWF_TTSC_PLUGIN_CACHE_DIR';
 const TTSC_PLUGIN_KEY_RE = /^[0-9a-f]{64}$/;
+const PRELINKED_DEPS_MANIFEST_ENV = 'KWF_PRELINKED_DEPS_MANIFEST';
+const RUNNER_IMAGE_DIGEST_ENV = 'KWF_RUNNER_IMAGE_DIGEST';
+const PRELINKED_MANIFEST_MAX_BYTES = 64 * 1024;
+const PRELINKED_DEPS_GRAPHS = Object.freeze({
+  'full-static': Object.freeze({ kind: 'test-scripts-shard', input: Object.freeze({}) }),
+  wiring: Object.freeze({ kind: 'ci-wiring-shard', input: Object.freeze({}) }),
+});
 const DIST_MANIFEST_MAX_BYTES = 16 * 1024 * 1024;
 const MAX_CACHED_DIST_FILE_BYTES = 32 * 1024 * 1024;
 const MAX_CACHED_DIST_TOTAL_BYTES = 128 * 1024 * 1024;
@@ -713,7 +725,7 @@ function trpcInstallFilters(kind, input) {
   return filters;
 }
 
-function installPlanFor(kind, input) {
+export function installPlanFor(kind, input) {
   switch (kind) {
     case 'format-check':
     case 'dependency-cycle-check':
@@ -851,6 +863,14 @@ function installPlanFor(kind, input) {
   }
 }
 
+export function prelinkedGraphInstallPlan(graph) {
+  if (typeof graph !== 'string' || !Object.hasOwn(PRELINKED_DEPS_GRAPHS, graph)) {
+    fail(`unknown prelinked dependency graph ${String(graph)}`);
+  }
+  const spec = PRELINKED_DEPS_GRAPHS[graph];
+  return installPlanFor(spec.kind, spec.input);
+}
+
 const TRANSFORM_CACHE_FAMILY_KINDS = Object.freeze({
   workers: 'cloud-agent-row',
   web: 'web-test-shard',
@@ -878,26 +898,144 @@ export function transformCacheInstallArgs(family, options = {}) {
   return args;
 }
 
-function installStepFor(kind, input, options = {}) {
-  const plan = installPlanFor(kind, input);
+export function installArgsForPlan(plan, options = {}) {
+  if (!plan || !Array.isArray(plan.filters) || typeof plan.ignoreScripts !== 'boolean') {
+    fail('invalid install plan');
+  }
   const seed = seedStatus(options);
   const args = ['install', '--frozen-lockfile'];
   if (plan.ignoreScripts) args.push('--ignore-scripts');
   for (const filter of plan.filters) args.push('--filter', filter);
-  const withArgs = extra => {
-    const list = [...args, ...extra];
-    const preferIndex = list.indexOf('--prefer-offline');
-    return preferIndex === -1
-      ? list
-      : list.filter((arg, index) => arg !== '--prefer-offline' || index === preferIndex);
-  };
-  if (!seed.available) return step('pnpm', withArgs(['--prefer-offline']));
+  if (!seed.available) return { offline: false, args: [...args, '--prefer-offline'] };
   const storeArg = `--config.store-dir=${seed.storeDir}`;
-  const offlineArgs = withArgs([storeArg, '--offline', '--prefer-offline']);
-  const onlineArgs = withArgs([storeArg, '--prefer-offline']);
-  return step('pnpm', offlineArgs, {
-    fallback: { command: 'pnpm', args: onlineArgs },
+  return {
+    offline: true,
+    storeDir: seed.storeDir,
+    args: [...args, storeArg, '--offline', '--prefer-offline'],
+    onlineArgs: [...args, storeArg, '--prefer-offline'],
+  };
+}
+
+function installStepFor(kind, input, options = {}, plan = installPlanFor(kind, input)) {
+  const install = installArgsForPlan(plan, options);
+  if (!install.offline) return step('pnpm', install.args);
+  return step('pnpm', install.args, {
+    fallback: { command: 'pnpm', args: install.onlineArgs },
   });
+}
+
+function monotonicMs() {
+  return Number(process.hrtime.bigint()) / 1e6;
+}
+
+function sameStringArray(left, right) {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+function realDirectory(path) {
+  try {
+    const stats = lstatSync(path);
+    return !stats.isSymbolicLink() && stats.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function realRegularFile(path) {
+  try {
+    const stats = lstatSync(path);
+    return !stats.isSymbolicLink() && stats.isFile();
+  } catch {
+    return false;
+  }
+}
+
+function prelinkedDepsHitFor(workDir, plan) {
+  const miss = reason => ({ hit: false, reason });
+  if (!plan || plan.ignoreScripts !== true) return miss('scripts-enabled');
+  const manifestPath = process.env[PRELINKED_DEPS_MANIFEST_ENV];
+  if (typeof manifestPath !== 'string' || manifestPath === '' || !isAbsolute(manifestPath)) {
+    return miss('manifest-absent');
+  }
+  let manifest;
+  try {
+    const stats = lstatSync(manifestPath);
+    if (
+      stats.isSymbolicLink() ||
+      !stats.isFile() ||
+      stats.size <= 0 ||
+      stats.size > PRELINKED_MANIFEST_MAX_BYTES
+    ) {
+      return miss('manifest-invalid');
+    }
+    manifest = validatePrelinkedDepsManifest(JSON.parse(readFileSync(manifestPath, 'utf8')));
+  } catch {
+    return miss('manifest-invalid');
+  }
+  const runnerImageDigest = process.env[RUNNER_IMAGE_DIGEST_ENV];
+  if (typeof runnerImageDigest !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(runnerImageDigest)) {
+    return miss('runner-digest-absent');
+  }
+  if (manifest.platform !== process.platform || manifest.arch !== process.arch) {
+    return miss('platform-mismatch');
+  }
+  if (manifest.runnerImageDigest !== runnerImageDigest) {
+    return miss('runner-digest-mismatch');
+  }
+  if (
+    manifest.ignoreScripts !== plan.ignoreScripts ||
+    !sameStringArray(manifest.filters, plan.filters)
+  ) {
+    return miss('plan-mismatch');
+  }
+  let currentWorkspaceDirs;
+  try {
+    currentWorkspaceDirs = workspaceDirs(workDir);
+  } catch {
+    return miss('workspace-unavailable');
+  }
+  if (!sameStringArray(manifest.workspaceDirs, currentWorkspaceDirs)) {
+    return miss('workspace-mismatch');
+  }
+  let seedKey;
+  let graphKey;
+  try {
+    seedKey = computePnpmSeedKey({ root: workDir });
+    graphKey = computePrelinkedGraphKey({
+      root: workDir,
+      seedKey,
+      filters: plan.filters,
+      ignoreScripts: plan.ignoreScripts,
+      runnerImageDigest,
+      platform: process.platform,
+      arch: process.arch,
+    });
+  } catch {
+    return miss('key-unavailable');
+  }
+  if (manifest.seedKey !== seedKey) return miss('seed-mismatch');
+  if (manifest.graphKey !== graphKey) return miss('graph-mismatch');
+  const rootModules = join(workDir, 'node_modules');
+  if (!realDirectory(rootModules)) return miss('modules-missing');
+  if (!realRegularFile(join(rootModules, '.modules.yaml'))) return miss('modules-missing');
+  const linkedWorkspaceDirs = new Set(manifest.linkedWorkspaceDirs);
+  for (const workspaceDir of manifest.workspaceDirs) {
+    const workspacePath = join(workDir, workspaceDir);
+    if (!realDirectory(workspacePath)) return miss('workspace-modules-missing');
+    const workspaceModules = join(workspacePath, 'node_modules');
+    if (linkedWorkspaceDirs.has(workspaceDir)) {
+      if (!realDirectory(workspaceModules)) return miss('workspace-modules-missing');
+      continue;
+    }
+    const modulesStats = lstatSync(workspaceModules, { throwIfNoEntry: false });
+    if (
+      modulesStats !== undefined &&
+      (modulesStats.isSymbolicLink() || !modulesStats.isDirectory())
+    ) {
+      return miss('workspace-modules-invalid');
+    }
+  }
+  return { hit: true, graphKey, seedKey };
 }
 
 function fail(message) {
@@ -2031,9 +2169,11 @@ export function resolveTaskCommand(task, options = {}) {
   }
   const built = buildCommands(kind, input, options);
   const unsupportedReason = built.reason ?? KIND_REASONS[kind] ?? null;
-  const steps = NO_INSTALL_KINDS.has(kind)
-    ? built.steps
-    : [installStepFor(kind, input, options), ...built.steps];
+  const installPlan = NO_INSTALL_KINDS.has(kind) ? null : installPlanFor(kind, input);
+  const steps =
+    installPlan === null
+      ? built.steps
+      : [installStepFor(kind, input, options, installPlan), ...built.steps];
   return {
     taskKey,
     suite,
@@ -2041,6 +2181,7 @@ export function resolveTaskCommand(task, options = {}) {
     kind,
     supported: unsupportedReason === null,
     unsupportedReason,
+    installPlan,
     steps,
   };
 }
@@ -2191,7 +2332,17 @@ function truncateUtf8Tail(text, maxBytes) {
 }
 
 function serializeResult(result) {
-  return `${JSON.stringify(result)}\n`;
+  const publicResult = {
+    version: result.version,
+    taskKey: result.taskKey,
+    status: result.status,
+    exitCode: result.exitCode,
+    durationMs: result.durationMs,
+    summary: result.summary,
+    annotations: result.annotations,
+    outputTail: result.outputTail,
+  };
+  return `${JSON.stringify(publicResult)}\n`;
 }
 
 function boundResult(result) {
@@ -2753,6 +2904,7 @@ export async function executeTask(
       sharedSignals,
     });
     let output = outcome.output;
+    let usedFallback = false;
     if (
       current.fallback &&
       externalTerminationSignal === null &&
@@ -2763,8 +2915,9 @@ export async function executeTask(
     ) {
       const fallbackRemaining = deadline === null ? undefined : deadline - Date.now();
       if (fallbackRemaining !== undefined && fallbackRemaining <= 0) {
-        return { stepCwd, outcome: null, output, timedOutBeforeRun: true };
+        return { stepCwd, outcome: null, output, timedOutBeforeRun: true, usedFallback: true };
       }
+      usedFallback = true;
       outcome = await runStep(current.fallback.command, current.fallback.args, {
         cwd: stepCwd,
         env: stepEnv,
@@ -2776,7 +2929,7 @@ export async function executeTask(
       });
       output += outcome.output;
     }
-    return { stepCwd, outcome, output, timedOutBeforeRun: false };
+    return { stepCwd, outcome, output, timedOutBeforeRun: false, usedFallback };
   };
   const applyFailure = failure => {
     if (!failure) return;
@@ -2855,6 +3008,35 @@ export async function executeTask(
   let trpcTypesChanged = true;
   let trpcProbeSkipped = false;
   let stepIndex = 0;
+  let installMode = null;
+  let installMs = null;
+  const restorePluginCacheOnce = () => {
+    if (pluginCacheDir === null || pluginCacheAttempted) return;
+    pluginCacheAttempted = true;
+    try {
+      const keys = computeTtscPluginKeys(workDir);
+      const restoredKey = restoreTtscPlugins(workDir, pluginCacheDir, keys);
+      if (restoredKey !== null) {
+        ttscCacheWarning(`hit key=${restoredKey.slice(0, 12)}`);
+      } else {
+        ttscCacheWarning(`miss keys=${keys.map(key => key.slice(0, 12)).join(',')}`);
+      }
+    } catch (error) {
+      ttscCacheWarning(
+        `restore skipped: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+  };
+  const recordInstall = graphKey => {
+    if (installMode === null || installMs === null) return;
+    const record = {
+      taskKey: resolved.taskKey.slice(0, 256),
+      installMode: installMode.slice(0, 32),
+      installMs,
+    };
+    if (typeof graphKey === 'string') record.graphKey = graphKey.slice(0, 12);
+    process.stderr.write(`kwf-task: install ${JSON.stringify(record)}\n`);
+  };
   while (stepIndex < resolved.steps.length) {
     const current = resolved.steps[stepIndex];
     if (current.lane !== undefined) {
@@ -2923,13 +3105,38 @@ export async function executeTask(
     }
     const stepCwd = current.cwd ? resolve(cwd, current.cwd) : cwd;
     const annotationCwd = current.annotationCwd ? resolve(cwd, current.annotationCwd) : stepCwd;
-    const remaining = deadline === null ? undefined : deadline - Date.now();
+    let remaining = deadline === null ? undefined : deadline - Date.now();
     if (remaining !== undefined && remaining <= 0) {
       status = 'timed_out';
       exitCode = 124;
       failureCwd = annotationCwd;
       failureOutput = '';
       break;
+    }
+    const isInstallStep =
+      stepIndex === 0 &&
+      resolved.installPlan !== null &&
+      current.command === 'pnpm' &&
+      current.args[0] === 'install';
+    if (isInstallStep) {
+      const prelinked = prelinkedDepsHitFor(workDir, resolved.installPlan);
+      if (prelinked.hit) {
+        installMode = 'prelinked-hit';
+        installMs = 0;
+        baseEnv.pnpm_config_verify_deps_before_run = 'false';
+        restorePluginCacheOnce();
+        recordInstall(prelinked.graphKey);
+        stepIndex++;
+        continue;
+      }
+      remaining = deadline === null ? undefined : deadline - Date.now();
+      if (remaining !== undefined && remaining <= 0) {
+        status = 'timed_out';
+        exitCode = 124;
+        failureCwd = annotationCwd;
+        failureOutput = '';
+        break;
+      }
     }
     if (current.trpcProbe === true) {
       const probeTimeout =
@@ -3031,7 +3238,17 @@ export async function executeTask(
         break;
       }
     }
+    const installStartedAt = isInstallStep ? monotonicMs() : null;
     const run = await runStepWithFallback(current, stepCwd, remainingAfterRestore);
+    if (installStartedAt !== null) {
+      installMs = Math.max(0, Math.round((monotonicMs() - installStartedAt) * 1000) / 1000);
+      if (current.fallback) {
+        installMode = run.usedFallback ? 'offline-fallback' : 'seeded-offline';
+      } else {
+        installMode = 'seedless';
+      }
+      recordInstall();
+    }
     appendOutput(run.output);
     stepIndex++;
     if (run.timedOutBeforeRun) {
@@ -3054,31 +3271,13 @@ export async function executeTask(
       applyFailure({ kind: 'step', outcome, stepCwd: annotationCwd });
       break;
     }
-    if (
-      pluginCacheDir !== null &&
-      !pluginCacheAttempted &&
-      current.command === 'pnpm' &&
-      current.args[0] === 'install'
-    ) {
-      pluginCacheAttempted = true;
-      try {
-        const keys = computeTtscPluginKeys(workDir);
-        const restoredKey = restoreTtscPlugins(workDir, pluginCacheDir, keys);
-        if (restoredKey !== null) {
-          ttscCacheWarning(`hit key=${restoredKey.slice(0, 12)}`);
-        } else {
-          ttscCacheWarning(`miss keys=${keys.map(key => key.slice(0, 12)).join(',')}`);
-        }
-      } catch (error) {
-        ttscCacheWarning(
-          `restore skipped: ${error instanceof Error ? error.message : String(error)}`
-        );
-      }
+    if (isInstallStep) {
+      restorePluginCacheOnce();
     }
   }
   const annotations =
     status === 'success' ? [] : parseFailureAnnotations(failureOutput, failureCwd, cwd);
-  return boundResult({
+  const result = {
     version: 1,
     taskKey: resolved.taskKey,
     status,
@@ -3090,7 +3289,12 @@ export async function executeTask(
         : summarize(status, exitCode, annotations, null, errorMessage, task.timeoutSeconds),
     annotations,
     outputTail: truncateUtf8Tail(combined, 8192),
-  });
+  };
+  if (installMode !== null && installMs !== null) {
+    result.installMode = installMode;
+    result.installMs = installMs;
+  }
+  return boundResult(result);
 }
 
 function parseArgs(argv) {
