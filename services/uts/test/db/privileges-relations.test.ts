@@ -42,11 +42,36 @@ describe('role attributes', () => {
       expect(Date.now() - started).toBeLessThan(6_000);
     };
 
+    // The server's FATAL arrives either on the in-flight query rejection or on the client error
+    // event, while the closed socket reports a plain error afterwards. Resolve with the first
+    // pg.DatabaseError; fall back to a plain error only when no DatabaseError has arrived.
+    const watchTermination = (client: pg.Client) => {
+      const { promise: terminated, resolve } = Promise.withResolvers<unknown>();
+      let resolved = false;
+      let plainError: unknown;
+      let fallback: ReturnType<typeof setTimeout> | undefined;
+      const complete = (error: unknown) => {
+        if (resolved) return;
+        resolved = true;
+        clearTimeout(fallback);
+        resolve(error);
+      };
+      const record = (error: unknown) => {
+        if (error instanceof pg.DatabaseError) {
+          complete(error);
+          return;
+        }
+        if (resolved) return;
+        plainError = error;
+        fallback ??= setTimeout(() => complete(plainError), 500);
+      };
+      client.on('error', record);
+      return { terminated, record, settled: () => resolved };
+    };
+
     const idleInTransaction = async () => {
       const client = await db.connect('uts_app_a');
-      const { promise: terminated, resolve } = Promise.withResolvers<unknown>();
-      // The server's error arrives first; the closed socket then reports a second one.
-      client.on('error', resolve);
+      const { terminated } = watchTermination(client);
       // The transaction limit would end the session at the same time; this test shows the idle one.
       await client.query('SET transaction_timeout = 0');
       await client.query('BEGIN');
@@ -60,20 +85,19 @@ describe('role attributes', () => {
 
     const transaction = async () => {
       const client = await db.connect('uts_app_a');
-      const { promise: terminated, resolve } = Promise.withResolvers<unknown>();
-      client.on('error', resolve);
+      const { terminated, record, settled } = watchTermination(client);
       await client.query('BEGIN');
       const started = Date.now();
-      let ended: unknown;
-      void terminated.then(error => {
-        ended = error;
-      });
       // The server's own clock drives the transaction limit, so the pauses are real time. Short
       // statements with short pauses keep the statement and idle limits from firing.
-      while (ended === undefined && Date.now() - started < 15_000) {
-        await client.query('SELECT 1').catch((error: unknown) => {
-          ended = error;
-        });
+      while (!settled() && Date.now() - started < 15_000) {
+        try {
+          await client.query('SELECT 1');
+        } catch (error) {
+          record(error);
+          break;
+        }
+        if (settled()) break;
         await sleep(1_000);
       }
       expect(Date.now() - started).toBeGreaterThanOrEqual(9_500);
