@@ -52,6 +52,11 @@ const renderSpectatorRow: ListRenderItem<SpectatorRow> = ({ item }) => (
   </View>
 );
 
+// Module-scope so the list's anchor memos keep a stable extractor reference.
+function spectatorRowMessageId(row: SpectatorRow): string | null {
+  return row.key ?? null;
+}
+
 function SpectatorCopy({ message }: Readonly<{ message: string }>) {
   return (
     <CenteredState contentContainerClassName={SCREEN_GUTTER_CLASS}>
@@ -279,6 +284,7 @@ function ReviewSpectatorBody({
           sessionId={reviewId}
           items={transcriptRows}
           keyExtractor={row => row.key ?? row.timestamp}
+          getMessageId={spectatorRowMessageId}
           hasOlderMessages={false}
           isLoadingOlderMessages={false}
           olderMessagesError={null}

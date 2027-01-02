@@ -113,6 +113,12 @@ const CHAT_HEADER_TITLE_MIN_WIDTH = 40;
  */
 const CHAT_HEADER_CONTENT_INSET = 2 * 14 + (ICON_TARGET_DP - 14) + 3.5;
 
+// The list's anchor memos depend on the message-id extractor, so keep the
+// reference stable across streamed chat re-renders.
+function chatTranscriptMessageId(item: ChatTranscriptItem): string | null {
+  return isLiveAnswerItem(item) ? null : item.info.id;
+}
+
 export function ChatScreen({ opened }: Readonly<ChatScreenProps>) {
   const { t } = useTranslation();
   const router = useRouter();
@@ -437,6 +443,7 @@ export function ChatScreen({ opened }: Readonly<ChatScreenProps>) {
           sessionId={state.sessionId}
           items={listItems}
           keyExtractor={keyExtractor}
+          getMessageId={chatTranscriptMessageId}
           hasOlderMessages={false}
           isLoadingOlderMessages={false}
           olderMessagesError={null}

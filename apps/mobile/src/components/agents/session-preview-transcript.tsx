@@ -23,6 +23,11 @@ function noopLoadOlderMessages(): void {
   // Intentionally empty — `hasOlderMessages` defaults to false.
 }
 
+// Module-scope so the list's anchor memos keep a stable extractor reference.
+function previewMessageId(message: StoredMessage): string {
+  return message.info.id;
+}
+
 export type SessionPreviewTranscriptState = {
   sessionId: string;
   messages: readonly StoredMessage[];
@@ -124,6 +129,7 @@ export function SessionPreviewTranscript({
             sessionId={sessionId}
             items={messages}
             keyExtractor={message => message.info.id}
+            getMessageId={previewMessageId}
             hasOlderMessages={hasOlderMessages}
             isLoadingOlderMessages={isLoadingOlderMessages}
             olderMessagesError={olderMessagesError}
