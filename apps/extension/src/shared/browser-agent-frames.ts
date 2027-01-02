@@ -5,13 +5,14 @@ import {
   applyAgentSnapshotLine,
   collapseWhitespace,
   createSensitiveValueMasker,
+  frameOriginOf,
   MASKED_VALUE,
   maskSnapshotLineName,
   originPatternMatches,
   toBrowserOrigin,
   truncatePreservingMask,
 } from './browser-agent-checks';
-import type { AgentSnapshotLine } from './browser-agent-checks';
+import type { AgentSnapshotLine, BrowserAgentFrame } from './browser-agent-checks';
 import { readFrameAgentProbes, readFrameSensitiveBoxes } from './browser-agent-probes';
 import type { FrameSensitiveBoxes } from './browser-agent-probes';
 import { readIsolatedFrames } from './browser-agent-isolated-probe';
@@ -29,6 +30,7 @@ import {
   UNCHECKED_TEXT_NOTE,
 } from './browser-tool-snapshot';
 
+export type { BrowserAgentFrame } from './browser-agent-checks';
 export { UNCHECKED_TEXT_NOTE } from './browser-tool-snapshot';
 
 /**
@@ -38,15 +40,6 @@ export { UNCHECKED_TEXT_NOTE } from './browser-tool-snapshot';
  * origin, its screenshot area is blacked out, and its console/network entries
  * are dropped.
  */
-
-export interface BrowserAgentFrame {
-  readonly id: string;
-  /** Absent on the tab's main frame. */
-  readonly parentId?: string;
-  /** `scheme://host[:port]`, `file://`, or the raw origin for a non-web frame. */
-  readonly origin: string;
-  readonly url: string;
-}
 
 const framePayloadSchema = z.object({
   id: z.string(),
@@ -66,27 +59,6 @@ const frameTreePayloadSchema = z.object({
     frame: framePayloadSchema,
   }),
 });
-
-/** How the protocol spells the origin of a sandboxed, `about:` or `data:` document. */
-const OPAQUE_SECURITY_ORIGINS: ReadonlySet<string | undefined> = new Set(['', '://', 'null']);
-
-const frameOriginOf = (frame: z.infer<typeof framePayloadSchema>, childFrame: boolean): string => {
-  // A sandboxed child frame has an opaque origin whatever its url says; the tab's own document is granted by url.
-  if (childFrame && OPAQUE_SECURITY_ORIGINS.has(frame.securityOrigin)) {
-    return 'opaque:null';
-  }
-
-  const url = frame.url === '' ? frame.urlFragment : frame.url;
-  const fromUrl = toBrowserOrigin(url);
-
-  if (fromUrl !== undefined) {
-    return fromUrl;
-  }
-
-  const declared = frame.securityOrigin ?? '';
-
-  return OPAQUE_SECURITY_ORIGINS.has(declared) ? 'opaque:null' : declared;
-};
 
 /** `childTarget` marks an out-of-process iframe's own tree, whose root is a child frame of the tab. */
 const flattenFrameTree = (
@@ -252,7 +224,7 @@ export const readAgentFrames = async (session: AgentFrameSession): Promise<Agent
     frames.push({
       id: frameId,
       // A URL no origin can be read from is opaque, so no grant matches it until the frame's own document names one.
-      origin: root?.origin ?? toBrowserOrigin(child.url) ?? 'opaque:null',
+      origin: root?.origin ?? frameOriginOf({ url: child.url }, true),
       parentId: root?.parentId ?? main.id,
       url,
     });

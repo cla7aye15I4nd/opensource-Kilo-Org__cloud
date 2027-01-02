@@ -1,12 +1,12 @@
 /* eslint-disable max-lines -- every probe answer the Firefox gate reads is parsed here against one payload set: frames, targets, focus, presence and mask boxes */
 import { z } from 'zod';
 import {
+  frameOriginOf,
   originPatternMatches,
   parseBrowserSensitiveProbe,
   parseSensitiveFieldPresence,
-  toBrowserOrigin,
 } from './browser-agent-checks';
-import type { BrowserSensitiveProbe } from './browser-agent-checks';
+import type { BrowserAgentFrame, BrowserSensitiveProbe } from './browser-agent-checks';
 import {
   MASK_FAILED_ERROR,
   maskScreenshotDataUrl,
@@ -53,12 +53,7 @@ export type IsolatedAgentProbe = (
 ) => Promise<readonly IsolatedProbeResult[]>;
 
 /** The frame shape `browser-agent-frames.ts` keys every scoping decision on. */
-export interface IsolatedAgentFrame {
-  readonly id: string;
-  readonly origin: string;
-  readonly parentId?: string;
-  readonly url: string;
-}
+export type IsolatedAgentFrame = BrowserAgentFrame;
 
 /**
  * One `target` probe's answer: the single matched element's classification,
@@ -168,15 +163,13 @@ export const readIsolatedFrames = async (probe: IsolatedAgentProbe): Promise<Iso
     const payload = parsePayload(result, framePayloadSchema);
 
     if (payload !== undefined) {
-      const opaque = payload.origin === '' || payload.origin === 'null';
-      const fromUrl = toBrowserOrigin(payload.url);
       const frame = {
         id: String(frameId),
         // A sandboxed child frame has an opaque origin whatever its url says; the tab's own document is granted by url.
-        origin:
-          opaque && (fromUrl === undefined || frameId !== MAIN_FRAME_ID)
-            ? 'opaque:null'
-            : (fromUrl ?? payload.origin),
+        origin: frameOriginOf(
+          { securityOrigin: payload.origin, url: payload.url },
+          frameId !== MAIN_FRAME_ID
+        ),
         url: payload.url,
       };
 
