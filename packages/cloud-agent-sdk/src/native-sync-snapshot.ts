@@ -25,7 +25,6 @@ import type { SessionSnapshot } from './types';
 // The intersection merges validated contract fields with the full JSON tree,
 // retaining nested metadata stripped from the display-facing contract schema.
 const nativeJsonObjectSchema = z.record(z.string(), z.json());
-const nativeMessageSchema = z.intersection(kilo2MessageSchema, nativeJsonObjectSchema);
 // Sync deliberately excludes local location/project bindings. Origin is display-only.
 const portableSessionSchema = kilo2SessionSchema
   .omit({ location: true })
@@ -105,16 +104,14 @@ const pageSchema = z.strictObject({
   entities: z.array(entitySchema).max(100),
   next: z.string().min(1).max(4096).nullable(),
 });
-const messageSchema = z.looseObject({
-  seq: positionSchema,
-  message: nativeMessageSchema,
-});
 const partsSchema = z.strictObject({ count: positionSchema, through: positionSchema });
 const partSchema = z.strictObject({
   messageID: idSchema,
   ordinal: positionSchema,
   position: positionSchema,
-  part: z.record(z.string(), z.json()),
+  // Resolved entity values are validated JSON at their boundary, so the part
+  // only needs to be an object here; the contract schema validates its shape.
+  part: z.custom<Record<string, unknown>>(value => record(value)),
 });
 const assetMappingSchema = z
   .object({
@@ -225,6 +222,151 @@ export function projectNativeSnapshot(snapshot: NativeSnapshot): NativeSnapshotP
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (!record(value)) return false;
+  // Match Zod's cross-realm plain-object check so objects decoded in another
+  // realm (such as a Response body) remain valid JSON records. Inspect the
+  // prototype rather than the value's own properties so a shadowed
+  // `constructor` cannot make a non-plain object pass.
+  const prototype: unknown = Object.getPrototypeOf(value);
+  if (prototype === null) return true;
+  if (!record(prototype)) return false;
+  const ctor: unknown = Object.getOwnPropertyDescriptor(prototype, 'constructor')?.value;
+  return (
+    typeof ctor === 'function' &&
+    Object.getOwnPropertyDescriptor(ctor, 'name')?.value === 'Object' &&
+    Function.prototype.toString.call(ctor) === Function.prototype.toString.call(Object)
+  );
+}
+
+/** Check that `value` is a JSON tree without cloning any of it. */
+function isJsonValue(value: unknown): boolean {
+  const active = new WeakSet<object>();
+  const check = (candidate: unknown): boolean => {
+    if (candidate === null) return true;
+    if (typeof candidate === 'string' || typeof candidate === 'boolean') return true;
+    if (typeof candidate === 'number') return Number.isFinite(candidate);
+    if (typeof candidate !== 'object') return false;
+    if (active.has(candidate)) return false;
+    active.add(candidate);
+    try {
+      if (Array.isArray(candidate)) {
+        for (let index = 0; index < candidate.length; index++) {
+          if (!Object.hasOwn(candidate, index) || !check(candidate[index])) return false;
+        }
+        return true;
+      }
+      if (!isPlainRecord(candidate)) return false;
+      for (const key of Object.keys(candidate)) {
+        if (!check(candidate[key])) return false;
+      }
+      return true;
+    } finally {
+      active.delete(candidate);
+    }
+  };
+  return check(value);
+}
+
+const jsonValueSchema = z.custom<unknown>(isJsonValue, { message: 'Expected a valid JSON value' });
+
+type NativeMergeResult = { valid: true; value: unknown } | { valid: false };
+
+function setOwn(target: Record<string, unknown>, key: string, value: unknown): void {
+  // JSON objects may carry an own `__proto__` property; bracket assignment
+  // would invoke the prototype setter instead of defining that data property.
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+/**
+ * Match Zod's intersection merge of a contract-parsed value with its full
+ * native JSON source, returning the source unchanged whenever the merge cannot
+ * change it. This preserves stripped nested metadata and transformed values
+ * without cloning the validated tree.
+ */
+function mergeNativeJson(contract: unknown, source: unknown): NativeMergeResult {
+  if (contract === source) return { valid: true, value: source };
+  if (isPlainRecord(contract) && isPlainRecord(source)) {
+    const contractKeys = Object.keys(contract);
+    let merged: Record<string, unknown> | undefined;
+    for (let index = 0; index < contractKeys.length; index++) {
+      const key = contractKeys[index];
+      if (key === undefined) continue;
+      const hasSource = Object.hasOwn(source, key);
+      let childValue: unknown;
+      if (hasSource) {
+        const child = mergeNativeJson(contract[key], source[key]);
+        if (!child.valid) return child;
+        childValue = child.value;
+        if (merged === undefined && childValue === source[key]) continue;
+      } else {
+        childValue = contract[key];
+      }
+      if (merged === undefined) {
+        merged = {};
+        for (let prior = 0; prior < index; prior++) {
+          const priorKey = contractKeys[prior];
+          if (priorKey !== undefined) setOwn(merged, priorKey, source[priorKey]);
+        }
+      }
+      setOwn(merged, key, childValue);
+    }
+    if (merged === undefined) return { valid: true, value: source };
+    for (const key of Object.keys(source)) {
+      if (!Object.hasOwn(contract, key)) setOwn(merged, key, source[key]);
+    }
+    return { valid: true, value: merged };
+  }
+  if (Array.isArray(contract) && Array.isArray(source)) {
+    if (contract.length !== source.length) return { valid: false };
+    let merged: unknown[] | undefined;
+    for (let index = 0; index < contract.length; index++) {
+      const child = mergeNativeJson(contract[index], source[index]);
+      if (!child.valid) return child;
+      if (merged === undefined) {
+        if (child.value === source[index]) continue;
+        merged = source.slice(0, index);
+      }
+      merged[index] = child.value;
+    }
+    return { valid: true, value: merged ?? source };
+  }
+  return { valid: false };
+}
+
+function tryParseNativeMessage(value: unknown): Kilo2Message | undefined {
+  const parsed = kilo2MessageSchema.safeParse(value);
+  if (!parsed.success) return undefined;
+  const merged = mergeNativeJson(parsed.data, value);
+  return merged.valid ? (merged.value as Kilo2Message) : undefined;
+}
+
+function parseNativeMessage(value: unknown): Kilo2Message {
+  const parsed = kilo2MessageSchema.safeParse(value);
+  if (!parsed.success) throw parsed.error;
+  const merged = mergeNativeJson(parsed.data, value);
+  if (!merged.valid) throw new Error('Native message failed contract validation');
+  return merged.value as Kilo2Message;
+}
+
+function parseMessageEnvelope(value: unknown): {
+  seq: number;
+  message: Kilo2Message;
+  parts: unknown;
+} {
+  if (!record(value)) throw new Error('Native snapshot message envelope must be an object');
+  return {
+    seq: positionSchema.parse(value['seq']),
+    message: parseNativeMessage(value['message']),
+    parts: Object.hasOwn(value, 'parts') ? value['parts'] : undefined,
+  };
 }
 
 /** Maximum simultaneous snapshot JSON blob reads. */
@@ -435,6 +577,280 @@ async function resolveSnapshotAssets(
   return { assetURLs, unavailable };
 }
 
+type SnapshotBlobConsumer = object;
+
+type SnapshotBlobFlight = {
+  hash: string;
+  consumers: Set<SnapshotBlobConsumer>;
+  controller: AbortController;
+  started: boolean;
+  settled: boolean;
+  promise: Promise<unknown>;
+  resolve: (value: unknown) => void;
+  reject: (reason: unknown) => void;
+  timer?: ReturnType<typeof setTimeout> | undefined;
+};
+
+type SnapshotBlobCoordinator = {
+  load(hash: string, consumer: SnapshotBlobConsumer): Promise<unknown>;
+  fence(consumer: SnapshotBlobConsumer): void;
+  abortAll(error: Error): void;
+};
+
+/**
+ * Share content-addressed blob reads across retry attempts of one snapshot
+ * call. Each distinct hash runs at most once, the total in-flight window stays
+ * bounded across attempts, and a fenced attempt's obsolete requests are
+ * preempted when a retry needs capacity. A new consumer of a still-pending
+ * read refreshes its request deadline instead of inheriting a stale timer.
+ */
+function createSnapshotBlobCoordinator(
+  request: (path: string, signal: AbortSignal) => Promise<unknown>,
+  path: string,
+  resolvedEntities: Map<string, unknown>
+): SnapshotBlobCoordinator {
+  const flights = new Map<string, SnapshotBlobFlight>();
+  const waiting: SnapshotBlobFlight[] = [];
+  const active = new Set<SnapshotBlobFlight>();
+  let aborted: Error | undefined;
+  let pumping = false;
+  const canceled = (): Error => new Error('Native snapshot blob read canceled');
+
+  const removeFlight = (flight: SnapshotBlobFlight): void => {
+    if (flight.timer !== undefined) {
+      clearTimeout(flight.timer);
+      flight.timer = undefined;
+    }
+    active.delete(flight);
+    if (flights.get(flight.hash) === flight) flights.delete(flight.hash);
+  };
+  const resolveFlight = (flight: SnapshotBlobFlight, value: unknown): void => {
+    if (flight.settled) return;
+    flight.settled = true;
+    removeFlight(flight);
+    flight.resolve(value);
+    pump();
+  };
+  const rejectFlight = (flight: SnapshotBlobFlight, error: unknown): void => {
+    if (flight.settled) return;
+    flight.settled = true;
+    removeFlight(flight);
+    flight.reject(error);
+    pump();
+  };
+  const scheduleDeadline = (flight: SnapshotBlobFlight): void => {
+    if (flight.timer !== undefined) clearTimeout(flight.timer);
+    flight.timer = setTimeout(() => {
+      flight.controller.abort();
+      rejectFlight(flight, new Error('Native snapshot request timed out'));
+    }, NATIVE_SYNC_REQUEST_DEADLINE_MS);
+  };
+  const start = (flight: SnapshotBlobFlight): void => {
+    if (aborted !== undefined) {
+      rejectFlight(flight, aborted);
+      return;
+    }
+    flight.started = true;
+    active.add(flight);
+    scheduleDeadline(flight);
+    let response: Promise<unknown>;
+    try {
+      response = request(`${path}/blobs/${flight.hash}`, flight.controller.signal);
+    } catch (error) {
+      rejectFlight(flight, error);
+      return;
+    }
+    void response.then(
+      raw => {
+        if (flight.settled) return;
+        try {
+          // Decoded blob bodies are an unknown boundary; validate JSON
+          // without cloning the already parsed tree.
+          const value = jsonValueSchema.parse(raw);
+          resolvedEntities.set(flight.hash, value);
+          resolveFlight(flight, value);
+        } catch (error) {
+          rejectFlight(flight, error);
+        }
+      },
+      error => rejectFlight(flight, error)
+    );
+  };
+  const nextWaiting = (): SnapshotBlobFlight | undefined => {
+    while (waiting.length > 0) {
+      const flight = waiting.shift();
+      if (flight === undefined) return undefined;
+      if (flight.settled || flight.consumers.size === 0) {
+        rejectFlight(flight, canceled());
+        continue;
+      }
+      return flight;
+    }
+    return undefined;
+  };
+  const hasWaiting = (): boolean => waiting.some(flight => !flight.settled);
+  const pump = (): void => {
+    if (pumping || aborted !== undefined) return;
+    pumping = true;
+    try {
+      while (true) {
+        if (active.size >= SNAPSHOT_READ_CONCURRENCY) {
+          if (!hasWaiting()) return;
+          // Prefer freeing capacity held by a fenced attempt's unattached read.
+          const obsolete = [...active].find(flight => flight.consumers.size === 0);
+          if (obsolete === undefined) return;
+          obsolete.controller.abort();
+          rejectFlight(obsolete, canceled());
+          continue;
+        }
+        const next = nextWaiting();
+        if (next === undefined) return;
+        start(next);
+      }
+    } finally {
+      pumping = false;
+    }
+  };
+
+  return {
+    load(hash, consumer) {
+      if (aborted !== undefined) return Promise.reject(aborted);
+      if (resolvedEntities.has(hash)) return Promise.resolve(resolvedEntities.get(hash));
+      const existing = flights.get(hash);
+      if (existing) {
+        existing.consumers.add(consumer);
+        if (existing.started) scheduleDeadline(existing);
+        return existing.promise;
+      }
+      let resolve!: (value: unknown) => void;
+      let reject!: (reason: unknown) => void;
+      const promise = new Promise<unknown>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      const flight: SnapshotBlobFlight = {
+        hash,
+        consumers: new Set([consumer]),
+        controller: new AbortController(),
+        started: false,
+        settled: false,
+        promise,
+        resolve,
+        reject,
+      };
+      flights.set(hash, flight);
+      waiting.push(flight);
+      pump();
+      return promise;
+    },
+    fence(consumer) {
+      for (const flight of [...flights.values()]) {
+        if (!flight.consumers.delete(consumer) || flight.consumers.size > 0) continue;
+        if (!flight.started) {
+          rejectFlight(flight, canceled());
+        }
+      }
+    },
+    abortAll(error) {
+      if (aborted !== undefined) return;
+      aborted = error;
+      const pending = [...flights.values()];
+      waiting.length = 0;
+      for (const flight of pending) {
+        flight.consumers.clear();
+        flight.controller.abort();
+        rejectFlight(flight, error);
+      }
+    },
+  };
+}
+
+/**
+ * Start entity blob reads as validated pages arrive, with a bounded in-flight
+ * window. Queued work stops on the first failure, a fenced attempt detaches
+ * from still-pending shared reads, and every in-flight rejection is handled.
+ */
+function createSnapshotBlobReader(
+  coordinator: SnapshotBlobCoordinator,
+  resolvedEntities: Map<string, unknown>
+) {
+  const queue: string[] = [];
+  let head = 0;
+  const scheduled = new Set<string>();
+  const consumer: SnapshotBlobConsumer = {};
+  let active = 0;
+  let closed = false;
+  let failure: SnapshotBlobFailure | undefined;
+  let idleResolve: (() => void) | undefined;
+
+  const hasQueued = (): boolean => head < queue.length;
+  const clearQueue = (): void => {
+    queue.length = 0;
+    head = 0;
+  };
+  const settled = (): boolean => failure !== undefined || (!hasQueued() && active === 0);
+  const notifySettled = (): void => {
+    if (!settled()) return;
+    const resolve = idleResolve;
+    idleResolve = undefined;
+    resolve?.();
+  };
+  const stop = (error: unknown): void => {
+    if (closed) return;
+    closed = true;
+    failure = { error };
+    clearQueue();
+    coordinator.fence(consumer);
+    notifySettled();
+  };
+  const pump = (): void => {
+    while (!closed && active < SNAPSHOT_READ_CONCURRENCY && hasQueued()) {
+      const hash = queue[head++];
+      if (hash === undefined) break;
+      if (!hasQueued()) clearQueue();
+      active++;
+      void (async () => {
+        try {
+          await coordinator.load(hash, consumer);
+        } catch (error) {
+          stop(error);
+        } finally {
+          active--;
+          if (!closed) {
+            pump();
+            notifySettled();
+          }
+        }
+      })();
+    }
+  };
+
+  return {
+    add(hash: string): void {
+      if (closed || resolvedEntities.has(hash) || scheduled.has(hash)) return;
+      scheduled.add(hash);
+      queue.push(hash);
+      pump();
+    },
+    failure: (): SnapshotBlobFailure | undefined => failure,
+    waitForIdle(): Promise<void> {
+      if (settled()) return Promise.resolve();
+      return new Promise<void>(resolve => {
+        idleResolve = resolve;
+      });
+    },
+    fence(): void {
+      if (closed) return;
+      closed = true;
+      clearQueue();
+      coordinator.fence(consumer);
+      notifySettled();
+    },
+  };
+}
+
+type SnapshotBlobFailure = { error: unknown };
+
 function reconstructMessages(
   entities: ResolvedEntity[],
   position: number
@@ -456,12 +872,12 @@ function reconstructMessages(
   const messages: NativeSnapshotMessage[] = [];
   for (const item of entities) {
     if (item.entity.kind !== 'message') continue;
-    const envelope = messageSchema.parse(item.value);
+    const envelope = parseMessageEnvelope(item.value);
     const message = envelope.message;
     if (message.id !== item.entity.id) throw new Error('Native message entity identity mismatch');
     const output: NativeSnapshotMessage = { message, seq: envelope.seq };
-    if (envelope['parts'] !== undefined) {
-      const frontier = partsSchema.safeParse(envelope['parts']);
+    if (envelope.parts !== undefined) {
+      const frontier = partsSchema.safeParse(envelope.parts);
       const matching = parts.get(message.id) ?? [];
       const ordered: { ordinal: number; part: unknown }[] = [];
       const ordinals = new Set<number>();
@@ -491,9 +907,9 @@ function reconstructMessages(
       if (complete) {
         ordered.sort((a, b) => a.ordinal - b.ordinal);
         const reconstructed = { ...message, content: ordered.map(part => part.part) };
-        const parsed = nativeMessageSchema.safeParse(reconstructed);
-        if (parsed.success) {
-          output.message = parsed.data;
+        const parsed = tryParseNativeMessage(reconstructed);
+        if (parsed !== undefined) {
+          output.message = parsed;
           output.partOrdinals = ordered.map(part => part.ordinal);
         } else {
           output.incomplete = true;
@@ -513,6 +929,7 @@ function reconstructMessages(
 async function readSnapshot(
   request: Request,
   sessionID: string,
+  blobCoordinator: SnapshotBlobCoordinator,
   readAsset?: NativeAssetReader,
   resolvedEntities: Map<string, unknown> = new Map(),
   blobs: SnapshotBlobStore = localBlobStore(),
@@ -527,76 +944,84 @@ async function readSnapshot(
     });
   }
 
-  const entities: NativeEntity[] = [];
+  const maxRevision = options.maxRevision;
+  const included: NativeEntity[] = [];
   const identities = new Set<string>();
   const cursors = new Set<string>();
+  const blobReader = createSnapshotBlobReader(blobCoordinator, resolvedEntities);
   let cursor: string | null = null;
-  do {
-    const query = `revision=${state.revision}&limit=100${cursor === null ? '' : `&cursor=${encodeURIComponent(cursor)}`}`;
-    const page = pageSchema.parse(await request(`${path}/entities?${query}`));
-    if (page.sessionID !== sessionID)
-      throw new Error('Native entity page session identity mismatch');
-    if (page.revision !== state.revision) throw snapshotChanged();
-    if (page.position !== state.position)
-      throw new Error('Native snapshot source position mismatch');
-    for (const entity of page.entities) {
-      const identity = `${entity.kind}/${entity.id}`;
-      if (identities.has(identity) || entity.revision > state.revision) {
-        throw new Error('Native snapshot contains inconsistent entities');
+  let entityCount = 0;
+  try {
+    do {
+      const failure = blobReader.failure();
+      if (failure !== undefined) throw failure.error;
+      const query = `revision=${state.revision}&limit=100${cursor === null ? '' : `&cursor=${encodeURIComponent(cursor)}`}`;
+      let page: z.infer<typeof pageSchema>;
+      try {
+        page = pageSchema.parse(await request(`${path}/entities?${query}`));
+      } catch (error) {
+        const blobFailure = blobReader.failure();
+        const retryable =
+          record(error) &&
+          (error['code'] === 'revision_changed' || error['code'] === 'blob_not_found');
+        // Wait for the pending page response before surfacing an earlier
+        // page's blob or JSON failure, so a recoverable revision response can
+        // still restart the read instead of being shadowed by stale prefetch.
+        if (blobFailure !== undefined && !retryable) throw blobFailure.error;
+        throw error;
       }
-      identities.add(identity);
-      entities.push(entity);
-    }
-    if (entities.length > 100_000) throw new Error('Native snapshot exceeds the entity limit');
-    cursor = page.next;
-    if (cursor !== null) {
-      if (cursors.has(cursor) || page.entities.length === 0) {
-        throw new Error('Native snapshot entity cursor did not advance');
+      if (page.sessionID !== sessionID)
+        throw new Error('Native entity page session identity mismatch');
+      if (page.revision !== state.revision) throw snapshotChanged();
+      if (page.position !== state.position)
+        throw new Error('Native snapshot source position mismatch');
+      for (const entity of page.entities) {
+        const identity = `${entity.kind}/${entity.id}`;
+        if (identities.has(identity) || entity.revision > state.revision) {
+          throw new Error('Native snapshot contains inconsistent entities');
+        }
+        identities.add(identity);
       }
-      cursors.add(cursor);
-    }
-  } while (cursor !== null);
-
-  // A frozen publication reads the current snapshot and then drops everything committed after its
-  // publication revision. Filtering here, before reconstruction, keeps every post-publication
-  // message, part, attachment and metadata update out regardless of the producer's own timestamps.
-  const maxRevision = options.maxRevision;
-  const included =
-    maxRevision === undefined
-      ? entities
-      : entities.filter(entity => entity.revision <= maxRevision);
+      entityCount += page.entities.length;
+      if (entityCount > 100_000) throw new Error('Native snapshot exceeds the entity limit');
+      cursor = page.next;
+      if (cursor !== null) {
+        if (cursors.has(cursor) || page.entities.length === 0) {
+          throw new Error('Native snapshot entity cursor did not advance');
+        }
+        cursors.add(cursor);
+      }
+      // A frozen publication reads the current snapshot and then drops everything committed
+      // after its publication revision. Filter before scheduling so excluded entities are
+      // never fetched, and start each page's distinct blobs as soon as the page validates.
+      for (const entity of page.entities) {
+        if (maxRevision !== undefined && entity.revision > maxRevision) continue;
+        included.push(entity);
+        if ('value' in entity) continue;
+        // Bare asset blob references are raw bytes, not entity JSON. Resolve only
+        // explicit inline mappings bound to authoritative native attachment positions.
+        if (entity.kind === 'asset') continue;
+        blobReader.add(entity.blob.hash);
+      }
+    } while (cursor !== null);
+  } catch (error) {
+    blobReader.fence();
+    throw error;
+  }
+  await blobReader.waitForIdle();
+  const blobFailure = blobReader.failure();
+  if (blobFailure !== undefined) throw blobFailure.error;
 
   const resolved: ResolvedEntity[] = [];
-  // Collect blob-backed entities in appearance order and read each distinct
-  // body once, concurrently within the bounded window. Content-addressed
-  // entries cached from a previous retry attempt are reused as-is.
-  const pending: { entity: NativeEntity; hash: string }[] = [];
-  const hashes = new Set<string>();
   for (const entity of included) {
     if ('value' in entity) {
       resolved.push({ entity, value: entity.value });
       continue;
     }
-    // Bare asset blob references are raw bytes, not entity JSON. Resolve only
-    // explicit inline mappings bound to authoritative native attachment positions.
     if (entity.kind === 'asset') continue;
-    pending.push({ entity, hash: entity.blob.hash });
-    hashes.add(entity.blob.hash);
-  }
-  await readWithBoundedConcurrency(
-    SNAPSHOT_READ_CONCURRENCY,
-    [...hashes]
-      .filter(hash => !resolvedEntities.has(hash))
-      .map(hash => async () => {
-        // Non-asset entity bodies are canonical JSON.
-        const value = z.json().parse(await request(`${path}/blobs/${hash}`));
-        resolvedEntities.set(hash, value);
-      })
-  );
-  for (const item of pending) {
-    const value = resolvedEntities.get(item.hash);
+    const value = resolvedEntities.get(entity.blob.hash);
     if (value === undefined) throw new Error('Native snapshot blob read was skipped');
-    resolved.push({ entity: item.entity, value });
+    resolved.push({ entity, value });
   }
   let session: NativeSnapshotSession | undefined;
   for (const item of resolved) {
@@ -654,57 +1079,33 @@ export async function fetchNativeSnapshot(
   options: NativeSnapshotReadOptions = {}
 ): Promise<NativeSnapshot> {
   sessionIDSchema.parse(sessionID);
-  const controller = new AbortController();
   let failure = new Error('Native snapshot read canceled');
-  const cancel = () => controller.abort();
-  const timeout = setTimeout(() => {
-    failure = new Error('Native snapshot read timed out');
-    controller.abort();
-  }, 120_000);
-  signal?.addEventListener('abort', cancel, { once: true });
-  if (signal?.aborted) cancel();
-  const runRequest = <T>(operation: () => Promise<T>) =>
-    new Promise<T>((resolve, reject) => {
-      if (controller.signal.aborted) {
-        reject(failure);
-        return;
-      }
-      const requestTimeout = setTimeout(() => {
-        failure = new Error('Native snapshot request timed out');
-        controller.abort();
-      }, NATIVE_SYNC_REQUEST_DEADLINE_MS);
-      const abort = () => {
-        clearTimeout(requestTimeout);
-        reject(failure);
-      };
-      controller.signal.addEventListener('abort', abort, { once: true });
-      void operation().then(
-        value => {
-          clearTimeout(requestTimeout);
-          controller.signal.removeEventListener('abort', abort);
-          if (controller.signal.aborted) reject(failure);
-          else resolve(value);
-        },
-        error => {
-          clearTimeout(requestTimeout);
-          controller.signal.removeEventListener('abort', abort);
-          reject(error);
-        }
-      );
-    });
-  const cancellable: Request = path =>
-    runRequest(() => request(path, { signal: controller.signal }));
-  const cancellableAsset = readAsset
-    ? (path: string, advertisedBytes: number) =>
-        runRequest(() => readAsset(path, advertisedBytes, { signal: controller.signal }))
-    : undefined;
+  let stopped = false;
+  let activeAttempt: AbortController | undefined;
+  const path = `/v1/sessions/${encodeURIComponent(sessionID)}`;
+  const resolvedEntities = new Map<string, unknown>();
+  const blobCoordinator = createSnapshotBlobCoordinator(
+    (blobPath, blobSignal) => request(blobPath, { signal: blobSignal }),
+    path,
+    resolvedEntities
+  );
+  const stop = (error: Error) => {
+    if (stopped) return;
+    stopped = true;
+    failure = error;
+    activeAttempt?.abort();
+    blobCoordinator.abortAll(error);
+  };
+  const timeout = setTimeout(() => stop(new Error('Native snapshot read timed out')), 120_000);
+  const onAbort = () => stop(new Error('Native snapshot read canceled'));
+  signal?.addEventListener('abort', onAbort, { once: true });
+  if (signal?.aborted) onAbort();
   // Content-addressed reads already settled stay cached across retry
   // attempts; an unchanged body cannot return different bytes. A supplied
   // client cache extends that reuse to later reads of the same session, but
   // this call's own bodies stay in a call-local map: one snapshot can want
   // more attachment bytes than the whole cache budget, and evicting a body
   // this call just downloaded would fail the read it is assembling.
-  const resolvedEntities = new Map<string, unknown>();
   const settled = localBlobStore();
   const blobStore: SnapshotBlobStore = blobs
     ? {
@@ -726,28 +1127,79 @@ export async function fetchNativeSnapshot(
     : settled;
   try {
     for (let attempt = 0; ; attempt++) {
+      if (stopped) throw failure;
+      const controller = new AbortController();
+      activeAttempt = controller;
+      let attemptFailure = new Error('Native snapshot attempt canceled');
+      let attemptTimedOut = false;
+      const runRequest = <T>(operation: () => Promise<T>) =>
+        new Promise<T>((resolve, reject) => {
+          if (controller.signal.aborted) {
+            reject(attemptFailure);
+            return;
+          }
+          const requestTimeout = setTimeout(() => {
+            attemptFailure = new Error('Native snapshot request timed out');
+            attemptTimedOut = true;
+            controller.abort();
+          }, NATIVE_SYNC_REQUEST_DEADLINE_MS);
+          const abort = () => {
+            clearTimeout(requestTimeout);
+            reject(attemptFailure);
+          };
+          controller.signal.addEventListener('abort', abort, { once: true });
+          void operation().then(
+            value => {
+              clearTimeout(requestTimeout);
+              controller.signal.removeEventListener('abort', abort);
+              if (controller.signal.aborted) reject(attemptFailure);
+              else resolve(value);
+            },
+            error => {
+              clearTimeout(requestTimeout);
+              controller.signal.removeEventListener('abort', abort);
+              reject(error);
+            }
+          );
+        });
+      const cancellable: Request = path =>
+        runRequest(() => request(path, { signal: controller.signal }));
+      const cancellableAsset = readAsset
+        ? (path: string, advertisedBytes: number) =>
+            runRequest(() => readAsset(path, advertisedBytes, { signal: controller.signal }))
+        : undefined;
       try {
         return await readSnapshot(
           cancellable,
           sessionID,
+          blobCoordinator,
           cancellableAsset,
           resolvedEntities,
           blobStore,
           options
         );
       } catch (error) {
+        // Cancel any request still in flight from the fenced attempt before a
+        // retry uses a fresh controller and the bounded blob window again.
+        controller.abort();
+        if (stopped) throw failure;
+        // A concurrent retryable failure must not mask this attempt's expired
+        // request deadline and extend a stalled read across retries.
+        if (attemptTimedOut) throw attemptFailure;
         if (
-          controller.signal.aborted ||
           attempt >= 2 ||
           !record(error) ||
           (error['code'] !== 'revision_changed' && error['code'] !== 'blob_not_found')
         ) {
           throw error;
         }
+      } finally {
+        if (activeAttempt === controller) activeAttempt = undefined;
       }
     }
   } finally {
     clearTimeout(timeout);
-    signal?.removeEventListener('abort', cancel);
+    signal?.removeEventListener('abort', onAbort);
+    blobCoordinator.abortAll(new Error('Native snapshot read canceled'));
   }
 }
