@@ -242,6 +242,54 @@ describe('body redaction', () => {
     expect(redactSensitiveBody('42')).toBeUndefined();
   });
 
+  it('replaces fields inside JSON-encoded string leaves', () => {
+    const nested = JSON.stringify({ session: 'value-a', keep: 'yes' });
+    const double = JSON.stringify(JSON.stringify({ session: 'value-b' }));
+
+    expect(redactSensitiveBody(JSON.stringify({ data: nested, list: [nested] }))).toBe(
+      JSON.stringify(
+        {
+          data: JSON.stringify({ session: '[REDACTED]', keep: 'yes' }),
+          list: [JSON.stringify({ session: '[REDACTED]', keep: 'yes' })],
+        },
+        null,
+        2
+      )
+    );
+    expect(redactSensitiveBody(JSON.stringify({ data: double }))).toBe(
+      JSON.stringify({ data: JSON.stringify(JSON.stringify({ session: '[REDACTED]' })) }, null, 2)
+    );
+  });
+
+  it('replaces fields in a top-level JSON string and malformed JSON leaves', () => {
+    expect(redactSensitiveBody(JSON.stringify('{"session":"value-a"}'))).toBe(
+      JSON.stringify('{"session":"[REDACTED]"}')
+    );
+
+    const malformed = redactSensitiveBody(JSON.stringify({ data: '{"session":"value-b"' }));
+
+    expect(malformed).toContain('[REDACTED]');
+    expect(malformed).not.toContain('value-b');
+  });
+
+  it('keeps unchanged JSON-encoded string leaves in their original spelling', () => {
+    expect(redactSensitiveBody('{"note":"{ \\"a\\": 1 }","label":"keep"}')).toBe(
+      JSON.stringify({ note: '{ "a": 1 }', label: 'keep' }, null, 2)
+    );
+  });
+
+  it('masks JSON-shaped string leaves nested past the depth bound', () => {
+    let nested = '{"session":"value-b"}';
+    for (let layer = 0; layer < 6; layer += 1) {
+      nested = JSON.stringify(nested);
+    }
+
+    const result = redactSensitiveBody(JSON.stringify({ data: nested }));
+
+    expect(result).toContain('[REDACTED]');
+    expect(result).not.toContain('value-b');
+  });
+
   it('keeps the unstructured pass when a JSON body is nested beyond the walk', () => {
     // A body nested far past the walk's recursion budget still returns, so the
     // Renderer keeps the body instead of the tool call failing.
@@ -351,6 +399,64 @@ describe('body redaction', () => {
   it('replaces bracket-notation names by fragment match', () => {
     expect(redactSensitiveBody('user[password]=hunter2&remember=true')).toBe(
       'user[password]=[REDACTED]&remember=true'
+    );
+  });
+
+  it('replaces form fields when a bracket-prefixed body is not JSON', () => {
+    expect(redactSensitiveBody('[user]=ada&session=value-a')).toBe('[user]=ada&session=[REDACTED]');
+    expect(redactSensitiveBody('[session]=value-a')).toBe('[session]=[REDACTED]');
+    expect(redactSensitiveBody('{session=value-a')).toBe('{session=[REDACTED]');
+  });
+
+  it('replaces form fields whose names are percent-encoded or use plus spaces', () => {
+    expect(redactSensitiveBody('user=ada&pass%77d=value-a')).toBe('user=ada&pass%77d=[REDACTED]');
+    expect(redactSensitiveBody('api%5Fkey=value-a&user+session=value-b')).toBe(
+      'api%5Fkey=[REDACTED]&user+session=[REDACTED]'
+    );
+    expect(redactSensitiveBody('pass%77d%ZZ=value-a')).toBe('pass%77d%ZZ=[REDACTED]');
+  });
+
+  it('replaces multipart fields in LF-only and mixed line-ending bodies', () => {
+    const lf = [
+      '--BOUNDARY',
+      'Content-Disposition: form-data; name="username"',
+      '',
+      'ada',
+      '--BOUNDARY',
+      'Content-Disposition: form-data; name="session"',
+      '',
+      'value-a',
+      '--BOUNDARY--',
+      '',
+    ].join('\n');
+
+    expect(redactSensitiveBody(lf)).toBe(
+      [
+        '--BOUNDARY',
+        'Content-Disposition: form-data; name="username"',
+        '',
+        'ada',
+        '--BOUNDARY',
+        'Content-Disposition: form-data; name="session"',
+        '',
+        '[REDACTED]',
+        '--BOUNDARY--',
+        '',
+      ].join('\n')
+    );
+
+    const mixed =
+      '--BOUNDARY\r\nContent-Disposition: form-data; name="session"\n\nvalue-a\r\n--BOUNDARY--\n';
+
+    expect(redactSensitiveBody(mixed)).toBe(
+      [
+        '--BOUNDARY',
+        'Content-Disposition: form-data; name="session"',
+        '',
+        '[REDACTED]',
+        '--BOUNDARY--',
+        '',
+      ].join('\r\n')
     );
   });
 
@@ -806,5 +912,25 @@ describe('response body rendering', () => {
     expect(renderResponseBody(encode('{"token":"t-1"}'), true)).toBe(
       `(base64, decoded) ${JSON.stringify({ token: '[REDACTED]' }, null, 2)}`
     );
+  });
+
+  it('leaves out a binary base64 body that cannot be decoded as text', () => {
+    const binary = encode('\u0089PNG\r\n\u001A\n');
+
+    expect(renderResponseBody(binary, true)).toBe(
+      `(base64) [${binary.length} characters left out: unable to check for credentials]`
+    );
+  });
+
+  it('leaves out a base64 body that is not valid base64', () => {
+    const invalid = 'not base64 !!!';
+
+    expect(renderResponseBody(invalid, true)).toBe(
+      `(base64) [${invalid.length} characters left out: unable to check for credentials]`
+    );
+  });
+
+  it('keeps the marker for an empty base64 body', () => {
+    expect(renderResponseBody('', true)).toBe('(base64) ');
   });
 });
