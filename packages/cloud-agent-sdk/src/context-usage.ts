@@ -115,6 +115,18 @@ function getAssistantContextUsage(info: unknown): AssistantContextUsageResult {
  *
  * A failed compaction is not a boundary: the context it tried to compact is
  * still in force, so the reading before it stays valid.
+ *
+ * Non-assistant messages, in-flight or failed compaction summaries, and
+ * assistant messages whose `tokens.output` is `0` are skipped so the previous
+ * reading remains visible until the newest turn emits output.
+ *
+ * A malformed assistant payload fails closed: if `tokens` is not a record,
+ * `tokens.output` is not a finite non-negative number, or (once `tokens.output`
+ * is greater than `0`) `providerID`/`modelID` are not strings, `cache` is not
+ * a record, any remaining token bucket (`input`, `reasoning`, `cache.read`,
+ * `cache.write`) is not a finite non-negative number, or their sum overflows
+ * to a non-finite number, the walk stops and returns `undefined` instead of
+ * falling back to an older message.
  */
 export function findLatestContextUsage(
   messages: readonly { info: unknown; parts?: readonly unknown[] }[]
