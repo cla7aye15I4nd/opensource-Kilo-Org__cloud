@@ -3,6 +3,7 @@ import {
   type KILO_API_MCP_ORG_PENDING_INTERACTIONS_SCOPE,
   KILO_API_MCP_READ_SCOPE,
   UTS_EXCHANGE_MIN_SUBJECT_SECONDS,
+  UTS_TOKEN_EXCHANGE_MAX_RETRY_AFTER_SECONDS,
 } from '@kilocode/uts-contracts';
 import { JSON_RPC_ERROR_CODES, JsonRpcFailure } from '../types';
 
@@ -60,7 +61,7 @@ const REUSE_FRACTION = 0.8;
 /** Isolate cache bound: one entry per live MCP access token. */
 export const DELEGATION_CACHE_ENTRIES = 1_024;
 /** The longest local wait a 503 or 429 answer sets, whatever `Retry-After` says. */
-export const MAX_UNAVAILABLE_WINDOW_SECONDS = 60;
+export const MAX_UNAVAILABLE_WINDOW_SECONDS = UTS_TOKEN_EXCHANGE_MAX_RETRY_AFTER_SECONDS;
 /** The most exchanges one isolate runs at once; above it a miss is a retryable refusal. */
 export const MAX_EXCHANGES_IN_FLIGHT = 32;
 /** Isolate bound on throttled `sid`s held; past it the oldest pause is dropped. */

@@ -18,8 +18,11 @@ import {
   UTS_TOKEN_EXCHANGE_STS_SCOPE,
   UTS_TOKEN_PATH,
   RuntimeDelegationRequestSchema,
+  readUtsTokenExchangeJson,
   resourceOriginOf,
   UtsEnvironmentSchema,
+  utsTokenExchangeErrorCode,
+  utsTokenExchangeRetryAfterSeconds,
   type UtsEnvironment,
 } from '@kilocode/uts-contracts';
 import { runtimeAuthorizationMaximumLifetimeMs } from '@kilocode/worker-utils/runtime-authorization-contract';
@@ -94,8 +97,6 @@ export function runtimeDelegationSignal(): AbortSignal {
   return AbortSignal.timeout(5_000);
 }
 
-/** A token answer is far smaller; anything larger is not the issuer's contract. */
-const DELEGATION_RESPONSE_MAX_BYTES = 16_384;
 const DEFAULT_RETRY_AFTER_SECONDS = 5;
 
 export type RuntimeDelegationEnv = StsBrokerEnv & {
@@ -199,59 +200,13 @@ export function delegationCallerToken(
   return workerCallerToken(binding, UTS_RUNTIME_DELEGATION_STS_SCOPE, waitUntil, brokerProof);
 }
 
-function parseJson(text: string): unknown {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return null;
-  }
-}
-
 /**
- * The parsed body of a bounded answer: null when the body is larger than the delegation contract
- * allows, empty, or not JSON. Callers treat null as the contract's `invalid_response`.
+ * The parsed body of a bounded answer: null when the body is unreadable, empty, or not JSON.
+ * Callers treat null as the contract's `invalid_response`.
  */
 export async function readBoundedJson(response: Response): Promise<unknown> {
-  const text = await boundedText(response);
-  return text === null ? null : parseJson(text);
-}
-
-async function boundedText(response: Response): Promise<string | null> {
-  const declared = Number(response.headers.get('content-length') ?? '0');
-  if (declared > DELEGATION_RESPONSE_MAX_BYTES) {
-    void response.body?.cancel().catch(() => undefined);
-    return null;
-  }
-  if (response.body === null) return '';
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let bytes = 0;
-  let text = '';
-  try {
-    for (;;) {
-      const read = await reader.read();
-      if (read.done) return text + decoder.decode();
-      const chunk: unknown = read.value;
-      if (
-        !(chunk instanceof Uint8Array) ||
-        (bytes += chunk.byteLength) > DELEGATION_RESPONSE_MAX_BYTES
-      ) {
-        void reader.cancel().catch(() => undefined);
-        return null;
-      }
-      text += decoder.decode(chunk, { stream: true });
-    }
-  } catch {
-    return null;
-  } finally {
-    reader.releaseLock();
-  }
-}
-
-function retryAfterSeconds(header: string | null): number {
-  return header !== null && /^\d{1,9}$/.test(header)
-    ? Math.max(Number(header), 1)
-    : DEFAULT_RETRY_AFTER_SECONDS;
+  const read = await readUtsTokenExchangeJson(response);
+  return read.ok ? read.body : null;
 }
 
 /**
@@ -259,8 +214,7 @@ function retryAfterSeconds(header: string | null): number {
  * a 5xx, `invalid_response` otherwise. No body or description ever leaves this function.
  */
 function refusalFor(status: number, body: unknown): RuntimeDelegationResult {
-  const error =
-    typeof body === 'object' && body !== null && 'error' in body ? body.error : undefined;
+  const error = utsTokenExchangeErrorCode(body);
   if (status === 429 && error === 'slow_down') {
     return { status: 'refused', reason: 'slow_down' };
   }
@@ -338,12 +292,12 @@ async function settleDelegationAnswer(
     return {
       status: 'refused',
       reason: 'slow_down',
-      retryAfterSeconds: retryAfterSeconds(response.headers.get('retry-after')),
+      retryAfterSeconds: utsTokenExchangeRetryAfterSeconds(response.headers.get('retry-after')),
     };
   }
-  const text = await boundedText(response);
-  if (text === null) return { status: 'refused', reason: 'invalid_response' };
-  const body = parseJson(text);
+  const read = await readUtsTokenExchangeJson(response);
+  if (!read.ok) return { status: 'refused', reason: 'invalid_response' };
+  const body = read.body;
   if (response.status !== 200) return refusalFor(response.status, body);
 
   const parsed = TokenExchangeResponseSchema.safeParse(body);
@@ -472,7 +426,7 @@ export async function revokeRuntimeDelegation(
   return response.status === 429
     ? {
         status: 'refused',
-        retryAfterSeconds: retryAfterSeconds(response.headers.get('retry-after')),
+        retryAfterSeconds: utsTokenExchangeRetryAfterSeconds(response.headers.get('retry-after')),
       }
     : { status: 'refused' };
 }

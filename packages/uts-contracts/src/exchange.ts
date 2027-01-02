@@ -83,3 +83,109 @@ export const TokenExchangeSlowDownSchema = z.strictObject({
   limit: z.enum(['subject', 'caller']),
 });
 export type TokenExchangeSlowDown = z.infer<typeof TokenExchangeSlowDownSchema>;
+
+/** Bound on a token-exchange answer; a token response is far smaller. */
+export const UTS_TOKEN_EXCHANGE_RESPONSE_MAX_BYTES = 16_384;
+
+/** Used when a response carries no usable `Retry-After`. */
+export const UTS_TOKEN_EXCHANGE_DEFAULT_RETRY_AFTER_SECONDS = 5;
+
+/** The issuer's limiter window: the longest `Retry-After` an answer may carry. */
+export const UTS_TOKEN_EXCHANGE_MAX_RETRY_AFTER_SECONDS = 60;
+
+/** The RFC 6749 error codes of the contract; any other value is `other`. */
+export const UTS_TOKEN_EXCHANGE_ERROR_CODES = [
+  'invalid_request',
+  'invalid_client',
+  'invalid_grant',
+  'invalid_scope',
+  'invalid_target',
+  'temporarily_unavailable',
+  'slow_down',
+] as const;
+export type UtsTokenExchangeErrorCode = (typeof UTS_TOKEN_EXCHANGE_ERROR_CODES)[number];
+
+export function utsTokenExchangeErrorCode(body: unknown): UtsTokenExchangeErrorCode | 'other' {
+  if (typeof body !== 'object' || body === null || !('error' in body)) return 'other';
+  return UTS_TOKEN_EXCHANGE_ERROR_CODES.find(code => code === body.error) ?? 'other';
+}
+
+/** Whole seconds to wait: malformed headers use the default and values clamp to 1..60. */
+export function utsTokenExchangeRetryAfterSeconds(header: string | null): number {
+  if (header === null || !/^\d{1,9}$/.test(header)) {
+    return UTS_TOKEN_EXCHANGE_DEFAULT_RETRY_AFTER_SECONDS;
+  }
+  return Math.min(Math.max(Number(header), 1), UTS_TOKEN_EXCHANGE_MAX_RETRY_AFTER_SECONDS);
+}
+
+export type UtsTokenExchangeReadFailureReason =
+  | 'too_large'
+  | 'non_byte_chunk'
+  | 'invalid_utf8'
+  | 'stream_error';
+
+export type UtsTokenExchangeReadResult =
+  | { ok: true; body: unknown }
+  | { ok: false; reason: UtsTokenExchangeReadFailureReason };
+
+/**
+ * Reads a token-exchange answer as JSON within the response bound. Oversized declared or streamed
+ * bodies, non-byte chunks, invalid UTF-8, aborted reads, and stream errors are unreadable without
+ * waiting on a pending stream cancellation. The reason separates transport read errors from
+ * bodies that break the response contract. Empty or non-JSON text parses to `null`.
+ */
+export async function readUtsTokenExchangeJson(
+  response: Response
+): Promise<UtsTokenExchangeReadResult> {
+  const declared = Number(response.headers.get('content-length') ?? '0');
+  if (declared > UTS_TOKEN_EXCHANGE_RESPONSE_MAX_BYTES) {
+    void response.body?.cancel().catch(() => undefined);
+    return { ok: false, reason: 'too_large' };
+  }
+  if (response.body === null) return { ok: true, body: null };
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
+  let bytes = 0;
+  let text = '';
+  try {
+    for (;;) {
+      let read: Awaited<ReturnType<typeof reader.read>>;
+      try {
+        read = await reader.read();
+      } catch {
+        void reader.cancel().catch(() => undefined);
+        return { ok: false, reason: 'stream_error' };
+      }
+      if (read.done) {
+        try {
+          text += decoder.decode();
+        } catch {
+          return { ok: false, reason: 'invalid_utf8' };
+        }
+        break;
+      }
+      const chunk: unknown = read.value;
+      if (!(chunk instanceof Uint8Array)) {
+        void reader.cancel().catch(() => undefined);
+        return { ok: false, reason: 'non_byte_chunk' };
+      }
+      if ((bytes += chunk.byteLength) > UTS_TOKEN_EXCHANGE_RESPONSE_MAX_BYTES) {
+        void reader.cancel().catch(() => undefined);
+        return { ok: false, reason: 'too_large' };
+      }
+      try {
+        text += decoder.decode(chunk, { stream: true });
+      } catch {
+        void reader.cancel().catch(() => undefined);
+        return { ok: false, reason: 'invalid_utf8' };
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  try {
+    return { ok: true, body: JSON.parse(text) };
+  } catch {
+    return { ok: true, body: null };
+  }
+}

@@ -178,6 +178,20 @@ describe('createRuntimeDelegation', () => {
     );
     expect(limited).toEqual({ status: 'refused', reason: 'slow_down', retryAfterSeconds: 7 });
 
+    const capped = await createRuntimeDelegation(
+      call(
+        vi.fn<typeof fetch>(async () =>
+          jsonResponse({ error: 'slow_down', limit: 'caller' }, 429, { 'retry-after': '3600' })
+        )
+      ),
+      {
+        subjectToken: 'grant',
+        deadlineSeconds: 1_800_000_000,
+        signal: new AbortController().signal,
+      }
+    );
+    expect(capped).toEqual({ status: 'refused', reason: 'slow_down', retryAfterSeconds: 60 });
+
     const down = await createRuntimeDelegation(
       call(vi.fn<typeof fetch>(async () => new Response('', { status: 503 }))),
       {
@@ -431,6 +445,23 @@ describe('renewRuntimeDelegation response-stream resilience', () => {
     await expect(
       renewRuntimeDelegation(
         call(vi.fn<typeof fetch>(async () => new Response(brokenBody, { status: 200 }))),
+        {
+          delegationId: '00000000-0000-0000-0000-000000000000',
+          signal: new AbortController().signal,
+        }
+      )
+    ).resolves.toEqual({ status: 'refused', reason: 'invalid_response' });
+  });
+
+  it('maps a non-byte renewal body stream to invalid_response instead of throwing', async () => {
+    const nonByteBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue('not-bytes' as unknown as Uint8Array);
+      },
+    });
+    await expect(
+      renewRuntimeDelegation(
+        call(vi.fn<typeof fetch>(async () => new Response(nonByteBody, { status: 200 }))),
         {
           delegationId: '00000000-0000-0000-0000-000000000000',
           signal: new AbortController().signal,

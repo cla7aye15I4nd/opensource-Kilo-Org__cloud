@@ -736,6 +736,78 @@ it('refuses a malformed invoke target before calling UTS', async () => {
   expect(fetchImpl).not.toHaveBeenCalled();
 });
 
+describe('createUtsTokenExchange response handling', () => {
+  const run = (response: Response) =>
+    createUtsTokenExchange({
+      environment: 'development',
+      callerToken: async () => ({ status: 'ok', token: 'sts-kilo-mcp' }),
+      fetch: async () => response,
+    })({ subjectToken: 'mcp-user', signal: new AbortController().signal });
+
+  it('caps a 503 Retry-After beyond the issuer window and defaults malformed headers', async () => {
+    await expect(
+      run(new Response(null, { status: 503, headers: { 'retry-after': '3600' } }))
+    ).resolves.toEqual({ status: 'unavailable', retryAfterSeconds: 60 });
+    await expect(
+      run(new Response(null, { status: 503, headers: { 'retry-after': 'later' } }))
+    ).resolves.toEqual({ status: 'unavailable', retryAfterSeconds: 5 });
+  });
+
+  it.each([
+    ['missing', undefined],
+    ['zero', '0'],
+    ['over the window', '61'],
+    ['not a number', 'later'],
+  ])('rejects a slow_down response with a %s Retry-After', async (_name, retryAfter) => {
+    const headers = retryAfter === undefined ? undefined : { 'retry-after': retryAfter };
+    await expect(
+      run(Response.json({ error: 'slow_down', limit: 'subject' }, { status: 429, headers }))
+    ).resolves.toEqual({ status: 'failed' });
+  });
+
+  it('fails oversized, non-byte and invalid UTF-8 bodies but retries an interrupted read', async () => {
+    const oversized = new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array(16_384 + 1));
+        },
+      }),
+      { status: 200 }
+    );
+    const nonByte = new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue('not-bytes' as unknown as Uint8Array);
+        },
+      }),
+      { status: 200 }
+    );
+    const invalidUtf8 = new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array([0xff]));
+        },
+      }),
+      { status: 200 }
+    );
+    const interrupted = new Response(
+      new ReadableStream<Uint8Array>({
+        pull(controller) {
+          controller.error(new Error('stream interrupted'));
+        },
+      }),
+      { status: 200 }
+    );
+    for (const response of [oversized, nonByte, invalidUtf8]) {
+      await expect(run(response)).resolves.toEqual({ status: 'failed' });
+    }
+    await expect(run(interrupted)).resolves.toEqual({
+      status: 'unavailable',
+      retryAfterSeconds: 5,
+    });
+  });
+});
+
 describe('UTS /mcp handler wiring', () => {
   const ctx = {
     waitUntil: () => {},
