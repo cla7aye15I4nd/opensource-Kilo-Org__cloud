@@ -85,7 +85,11 @@ const OkBundleSchema = z.strictObject({
   workload: WorkloadNameSchema,
   environment: StsEnvironmentSchema,
   etag: BundleEtagSchema,
-  /** True when the manager was unreachable at the last refresh and STS serves its last-known copy. */
+  /**
+   * True when the delivered copy is stale: the manager was unreachable at the last refresh, the
+   * stored `fetchedAt` is unreadable or older than STS's stale window, or a served or expired
+   * retained last-good secret is past that window.
+   */
   stale: z.boolean(),
   fetchedAt: z.iso.datetime(),
   secrets: z
