@@ -860,6 +860,7 @@ describe('production session host composition', () => {
       await settle();
       f.event(feed, 'session.turn.open', { sessionID: 'ses_root' });
       await f.advance(CONTROL_PLANE_TIMERS.wrapper.turnHardCapMs);
+      await waitFor(() => !f.host.runtimes.needsCompute());
       expect(f.host.runtimes.needsCompute()).toBe(false);
       expect(f.host.getHeartbeat().active).toBe(true);
       submit('m2');
@@ -868,7 +869,7 @@ describe('production session host composition', () => {
       await f.advance(120_001);
       expect(f.frames.filter(frame => frame.type === 'session.outcome')).toHaveLength(1);
       committed.resolve({ success: true });
-      await settle();
+      await waitFor(() => f.prompts.length === 2);
       expect(f.prompts).toHaveLength(2);
       f.event(feed, 'session.turn.open', { sessionID: 'ses_root' });
       f.event(feed, 'session.status', { sessionID: 'ses_root', status: { type: 'idle' } });
