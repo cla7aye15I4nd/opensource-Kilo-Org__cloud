@@ -35,6 +35,15 @@ export const events = sqliteTable(
       .where(
         sql`${table.stream_event_type} = 'preparing' AND ${table.entity_id} >= 'preparation/attempt/' AND ${table.entity_id} < 'preparation/attempt0'`
       ),
+    index('idx_events_preparation_attempt_snapshots')
+      .on(
+        sql`json_extract(${table.payload}, '$.triggerMessageId')`,
+        sql`json_extract(${table.payload}, '$.attempt.startedAt')`,
+        table.id
+      )
+      .where(
+        sql`${table.stream_event_type} = 'preparing' AND ${table.entity_id} >= 'preparation/attempt/' AND ${table.entity_id} < 'preparation/attempt0' AND instr(${table.entity_id}, '/step/') = 0 AND json_valid(${table.payload}) AND json_extract(${table.payload}, '$.action') = 'attempt_snapshot'`
+      ),
     index('idx_events_prunable_mutation_cursor')
       .on(table.mutation_cursor, table.entity_id)
       .where(

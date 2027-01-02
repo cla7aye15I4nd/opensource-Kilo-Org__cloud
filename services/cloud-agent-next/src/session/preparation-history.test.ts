@@ -2244,4 +2244,84 @@ describe('preparation snapshot SQL queries', () => {
     expect(rows.some(row => row.payload === '{not json')).toBe(true);
     expect(listPreparationAttempts(queries).map(attempt => attempt.id)).toEqual(['valid']);
   });
+
+  it('finds the latest attempt snapshot for a message through the partial expression index', async () => {
+    const { queries, sqlite, statements } = await sqliteFixture();
+    const attemptPayload = (id: string, triggerMessageId: string, startedAt: number): string =>
+      JSON.stringify({
+        action: 'attempt_snapshot',
+        attemptId: id,
+        triggerMessageId,
+        attempt: {
+          id,
+          triggerMessageId,
+          status: 'completed',
+          startedAt,
+          revision: 1,
+        },
+      });
+    const insert = sqlite.prepare(
+      `INSERT INTO events (execution_id, session_id, stream_event_type, payload, timestamp, entity_id, mutation_cursor)
+       VALUES ('', 'sess-1', ?, ?, ?, ?, ?)`
+    );
+    let cursor = 1;
+    const seed = (streamEventType: string, payload: string, entityId: string, timestamp = 1) =>
+      insert.run(streamEventType, payload, timestamp, entityId, cursor++);
+
+    seed('preparing', attemptPayload('older', 'msg-1', 100), 'preparation/attempt/older');
+    seed('preparing', attemptPayload('newer', 'msg-1', 200), 'preparation/attempt/newer');
+    seed('preparing', attemptPayload('tie-low', 'msg-1', 200), 'preparation/attempt/tie-low');
+    seed('preparing', attemptPayload('tie-high', 'msg-1', 200), 'preparation/attempt/tie-high');
+    seed(
+      'preparing',
+      attemptPayload('step-with-high-start', 'msg-1', 999),
+      'preparation/attempt/step-with-high-start/step/phase:kilo_server'
+    );
+    seed(
+      'preparing',
+      attemptPayload('output-with-high-start', 'msg-1', 999),
+      'preparation/output/attempt/output-with-high-start'
+    );
+    seed(
+      'kilocode',
+      attemptPayload('non-preparing', 'msg-1', 999),
+      'preparation/attempt/non-preparing'
+    );
+    seed('preparing', attemptPayload('other-message', 'msg-2', 999), 'preparation/attempt/msg-2');
+    seed('preparing', '{not json', 'preparation/attempt/malformed-object');
+    seed('preparing', '[', 'preparation/attempt/malformed-array');
+    seed('preparing', 'null', 'preparation/attempt/malformed-null');
+    seed(
+      'preparing',
+      attemptPayload('group-a', 'msg-1', 50),
+      'preparation/attempt/group/attempt-a'
+    );
+
+    const attemptId = (prefix: string) => {
+      const row = queries.findLatestAttemptSnapshotForMessage(prefix, 'msg-1');
+      return row ? JSON.parse(row.payload).attemptId : null;
+    };
+
+    expect(attemptId('preparation/attempt/')).toBe('tie-high');
+    expect(attemptId('preparation/attempt/group/')).toBe('group-a');
+    expect(
+      queries.findLatestAttemptSnapshotForMessage('preparation/attempt/missing/', 'msg-1')
+    ).toBeNull();
+
+    statements.length = 0;
+    expect(attemptId('preparation/attempt/')).toBe('tie-high');
+    const lookup = statements.find(statement => /attempt\.startedAt/.test(statement.sql));
+    expect(lookup).toBeDefined();
+    const plan = sqlite
+      .prepare(`EXPLAIN QUERY PLAN ${lookup?.sql ?? ''}`)
+      .all(...(lookup?.params ?? []))
+      .map(row => String((row as { detail: unknown }).detail));
+    expect(
+      plan.some(detail =>
+        detail.includes('SEARCH events USING INDEX idx_events_preparation_attempt_snapshots')
+      )
+    ).toBe(true);
+    expect(plan.some(detail => detail.includes('TEMP B-TREE'))).toBe(false);
+    expect(plan.some(detail => detail === 'SCAN events')).toBe(false);
+  });
 });

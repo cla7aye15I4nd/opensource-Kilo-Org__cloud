@@ -55,6 +55,7 @@ const snapshots = [
   '0015',
   '0016',
   '0017',
+  '0018',
 ].map(version =>
   snapshotSchema.parse(
     JSON.parse(
@@ -143,6 +144,7 @@ describe('restored history migration bundle', () => {
       '0015_events_messages_parent_id_index',
       '0016_events_v1_messages_parent_id_index',
       '0017_events_preparation_attempt_mutation_cursor_index',
+      '0018_events_preparation_attempt_snapshots_index',
     ]);
     expect(Object.keys(migrations.migrations)).toEqual([
       'm0000',
@@ -163,6 +165,7 @@ describe('restored history migration bundle', () => {
       'm0015',
       'm0016',
       'm0017',
+      'm0018',
     ]);
     expect(migrations.migrations.m0003).toContain('UPDATE `events` SET `mutation_cursor` = `id`');
     expect(migrations.migrations.m0003).toContain('coalesce(max(`mutation_cursor`), 0)');
@@ -876,6 +879,115 @@ CREATE INDEX \`${legacyName}\` ON \`events\` (\`session_id\`,json_extract(\`payl
     expect(migrations.migrations.m0017.trim()).toBe(
       `CREATE INDEX \`${name}\` ON \`events\` (\`stream_event_type\`,\`mutation_cursor\`,\`id\`) WHERE ${expectedWhere};`
     );
+  });
+
+  it('indexes preparation attempt snapshot lookups by message and recency through one partial expression index', () => {
+    const name = 'idx_events_preparation_attempt_snapshots';
+    const expectedColumns = [
+      `json_extract("payload", '$.triggerMessageId')`,
+      `json_extract("payload", '$.attempt.startedAt')`,
+      'id',
+    ];
+    const expectedWhere = `"events"."stream_event_type" = 'preparing' AND "events"."entity_id" >= 'preparation/attempt/' AND "events"."entity_id" < 'preparation/attempt0' AND instr("events"."entity_id", '/step/') = 0 AND json_valid("events"."payload") AND json_extract("events"."payload", '$.action') = 'attempt_snapshot'`;
+
+    const table = getTableConfig(events);
+    const index = table.indexes.find(candidate => candidate.config.name === name);
+    expect(index).toBeDefined();
+    if (index === undefined) throw new Error(`Missing ${name} index`);
+    expect(index.config.unique).toBe(false);
+    expect(index.config.columns.map(column => unqualifyEvents(renderIndexColumn(column)))).toEqual(
+      expectedColumns
+    );
+    const where = index.config.where;
+    expect(where).toBeDefined();
+    if (where === undefined) throw new Error(`Missing ${name} predicate`);
+    expect(unqualifyEvents(sqliteDialect.sqlToQuery(where).sql)).toBe(
+      unqualifyEvents(expectedWhere)
+    );
+
+    const final = snapshots.at(-1);
+    expect(final?.tables.events.indexes[name]).toEqual({
+      name,
+      columns: expectedColumns,
+      isUnique: false,
+      where: expectedWhere,
+    });
+    expect(migrations.migrations.m0018.trim()).toBe(
+      `CREATE INDEX \`${name}\` ON \`events\` (json_extract(\`payload\`, '$.triggerMessageId'),json_extract(\`payload\`, '$.attempt.startedAt'),\`id\`) WHERE ${expectedWhere};`
+    );
+
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const apply = (statement: string) => {
+        for (const part of statement.split('--> statement-breakpoint')) {
+          if (part.trim()) sqlite.exec(part);
+        }
+      };
+      for (const migration of [
+        'm0000',
+        'm0001',
+        'm0002',
+        'm0003',
+        'm0004',
+        'm0005',
+        'm0006',
+        'm0007',
+        'm0008',
+        'm0009',
+        'm0010',
+        'm0011',
+        'm0012',
+        'm0013',
+        'm0014',
+        'm0015',
+        'm0016',
+        'm0017',
+      ] as const) {
+        apply(migrations.migrations[migration]);
+      }
+      const insert = sqlite.prepare(
+        `INSERT INTO events (execution_id, session_id, stream_event_type, payload, timestamp, entity_id)
+         VALUES ('', 'sess-1', ?, ?, ?, ?)`
+      );
+      const updatePayload = sqlite.prepare('UPDATE events SET payload = ? WHERE entity_id = ?');
+      insert.run('preparing', '{', 1, 'preparation/attempt/malformed');
+      insert.run('preparing', 'not json', 2, 'preparation/attempt/malformed-text');
+      insert.run('preparing', '[', 3, 'preparation/attempt/malformed-array');
+      insert.run(
+        'preparing',
+        '{"action":"attempt_snapshot","attemptId":"attempt-1","attempt":{"id":"attempt-1","triggerMessageId":"msg-1","status":"running","startedAt":1,"revision":1}}',
+        4,
+        'preparation/attempt/attempt-1'
+      );
+      expect(() => apply(migrations.migrations.m0018)).not.toThrow();
+      expect(
+        sqlite.prepare(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?`).get(name)
+      ).toBeDefined();
+      expect(() =>
+        insert.run('preparing', '{', 5, 'preparation/attempt/malformed-insert')
+      ).not.toThrow();
+      expect(() => updatePayload.run('{', 'preparation/attempt/attempt-1')).not.toThrow();
+      expect(() => updatePayload.run('null', 'preparation/attempt/attempt-1')).not.toThrow();
+      expect(() =>
+        insert.run(
+          'preparing',
+          '{"action":"attempt_snapshot","attemptId":"attempt-2","attempt":{"id":"attempt-2","triggerMessageId":"msg-1","status":"running","startedAt":2,"revision":1}}',
+          6,
+          'preparation/attempt/attempt-2'
+        )
+      ).not.toThrow();
+      const plan = sqlite
+        .prepare(
+          `EXPLAIN QUERY PLAN SELECT * FROM events WHERE "events"."stream_event_type" = 'preparing' AND "events"."entity_id" >= 'preparation/attempt/' AND "events"."entity_id" < 'preparation/attempt0' AND instr("events"."entity_id", '/step/') = 0 AND json_valid("events"."payload") AND json_extract("events"."payload", '$.action') = 'attempt_snapshot' AND json_extract("events"."payload", '$.triggerMessageId') = ? ORDER BY json_extract("events"."payload", '$.attempt.startedAt') DESC, "events"."id" DESC LIMIT 1`
+        )
+        .all('msg-1')
+        .map(row => String((row as { detail: unknown }).detail));
+      expect(plan.some(detail => detail.includes(`SEARCH events USING INDEX ${name}`))).toBe(true);
+      expect(plan.some(detail => detail.includes('TEMP B-TREE'))).toBe(false);
+      expect(plan.some(detail => detail === 'SCAN events')).toBe(false);
+    } finally {
+      sqlite.close();
+    }
   });
 
   it('keys the durable cost total by session scope and tracks the backfill watermark', () => {

@@ -505,16 +505,22 @@ export function createEventQueries(db: DrizzleSqliteDODatabase, rawSql: SqlStora
       triggerMessageId: string
     ): StoredEvent | null {
       const upperBound = prefixUpperBound(prefix);
+      const defaultAttemptPrefix = prefix === 'preparation/attempt/';
       const row = db
         .select()
         .from(events)
         .where(
           and(
-            gte(events.entity_id, prefix),
-            upperBound === null ? undefined : lt(events.entity_id, upperBound),
-            sql`+${events.stream_event_type} = 'preparing'`,
+            defaultAttemptPrefix
+              ? sql`${events.entity_id} >= 'preparation/attempt/' AND ${events.entity_id} < 'preparation/attempt0'`
+              : gte(events.entity_id, prefix),
+            defaultAttemptPrefix || upperBound === null
+              ? undefined
+              : lt(events.entity_id, upperBound),
+            sql`${events.stream_event_type} = 'preparing'`,
             sql`instr(${events.entity_id}, '/step/') = 0`,
-            eq(sql<string>`json_extract(${events.payload}, '$.action')`, 'attempt_snapshot'),
+            sql`json_valid(${events.payload})`,
+            sql`json_extract(${events.payload}, '$.action') = 'attempt_snapshot'`,
             eq(sql<string>`json_extract(${events.payload}, '$.triggerMessageId')`, triggerMessageId)
           )
         )
