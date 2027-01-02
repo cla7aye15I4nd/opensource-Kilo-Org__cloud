@@ -4,7 +4,16 @@ import { TRPCError } from '@trpc/server';
 import type { z } from 'zod';
 import { readCloudAgentErrorFields } from '@kilocode/app-shared/cloud-agent-error';
 import { sessionReadUnavailableError } from '@/lib/session-trpc-errors';
-import { CLOUD_AGENT_NEXT_SESSIONS_READ_SCOPE } from '@kilocode/uts-contracts';
+import {
+  CLOUD_AGENT_NEXT_MESSAGE_RESULT_READ_SCOPE,
+  CLOUD_AGENT_NEXT_ORG_SESSION_HISTORY_HYDRATE_SCOPE,
+  CLOUD_AGENT_NEXT_PENDING_INTERACTIONS_READ_SCOPE,
+  CLOUD_AGENT_NEXT_PREVIEW_OPTIONS_READ_SCOPE,
+  CLOUD_AGENT_NEXT_SESSIONS_READ_SCOPE,
+  CLOUD_AGENT_NEXT_SESSION_HISTORY_HYDRATE_SCOPE,
+  type CLOUD_AGENT_NEXT_ALLOCATION_OFFERS_READ_SCOPE,
+  type CLOUD_AGENT_NEXT_ORG_MESSAGE_RESULT_READ_SCOPE,
+} from '@kilocode/uts-contracts';
 import {
   PERSONAL_ENVIRONMENT_BUILD_READ_SCOPE,
   type PersonalEnvironmentBuildRead,
@@ -25,14 +34,14 @@ type BrowserReadContext = ScopedBrowserContext;
 
 type BrowserReadProcedures = {
   [CLOUD_AGENT_NEXT_SESSIONS_READ_SCOPE]: 'getSession' | 'getPreparationAttempts';
-  'cloud-agent-next:pending-interactions.read': 'getPendingInteractions';
-  'cloud-agent-next:org-message-result.read': 'getMessageResult';
-  'cloud-agent-next:allocation-offers.read': 'getSandboxSelectionOptions';
+  [CLOUD_AGENT_NEXT_PENDING_INTERACTIONS_READ_SCOPE]: 'getPendingInteractions';
+  [CLOUD_AGENT_NEXT_ORG_MESSAGE_RESULT_READ_SCOPE]: 'getMessageResult';
+  [CLOUD_AGENT_NEXT_ALLOCATION_OFFERS_READ_SCOPE]: 'getSandboxSelectionOptions';
   [PERSONAL_ENVIRONMENT_BUILD_READ_SCOPE]: PersonalEnvironmentBuildRead;
-  'cloud-agent-next:message-result.read': 'getMessageResult';
-  'cloud-agent-next:session-history.hydrate': 'getSessionMessagesPage';
-  'cloud-agent-next:org-session-history.hydrate': 'getSessionMessagesPage';
-  'cloud-agent-next:preview-options.read': 'getPreviewOptions';
+  [CLOUD_AGENT_NEXT_MESSAGE_RESULT_READ_SCOPE]: 'getMessageResult';
+  [CLOUD_AGENT_NEXT_SESSION_HISTORY_HYDRATE_SCOPE]: 'getSessionMessagesPage';
+  [CLOUD_AGENT_NEXT_ORG_SESSION_HISTORY_HYDRATE_SCOPE]: 'getSessionMessagesPage';
+  [CLOUD_AGENT_NEXT_PREVIEW_OPTIONS_READ_SCOPE]: 'getPreviewOptions';
 };
 
 export type ScopedPreviewOptionsReader = (
@@ -41,9 +50,9 @@ export type ScopedPreviewOptionsReader = (
 ) => Promise<z.output<typeof workerPreviewOptionsSchema>>;
 
 type OrgReadScope =
-  | 'cloud-agent-next:org-message-result.read'
-  | 'cloud-agent-next:org-session-history.hydrate'
-  | 'cloud-agent-next:allocation-offers.read';
+  | typeof CLOUD_AGENT_NEXT_ORG_MESSAGE_RESULT_READ_SCOPE
+  | typeof CLOUD_AGENT_NEXT_ORG_SESSION_HISTORY_HYDRATE_SCOPE
+  | typeof CLOUD_AGENT_NEXT_ALLOCATION_OFFERS_READ_SCOPE;
 type ReadTarget = {
   [S in keyof BrowserReadProcedures]: S extends OrgReadScope
     ? { scope: S; org: string }
@@ -109,7 +118,7 @@ export async function queryScopedPendingInteractions(
 ) {
   const query = await createScopedBrowserQuery(
     ctx,
-    { scope: 'cloud-agent-next:pending-interactions.read' },
+    { scope: CLOUD_AGENT_NEXT_PENDING_INTERACTIONS_READ_SCOPE },
     unavailable
   );
   return query('getPendingInteractions', { cloudAgentSessionId });
@@ -147,7 +156,7 @@ export async function queryScopedMessageResult(
 ) {
   const query = await createScopedBrowserQuery(
     ctx,
-    { scope: 'cloud-agent-next:message-result.read' },
+    { scope: CLOUD_AGENT_NEXT_MESSAGE_RESULT_READ_SCOPE },
     unavailable,
     signal
   );
@@ -180,7 +189,7 @@ export async function queryScopedSessionMessagesPage(
 ) {
   const query = await createScopedBrowserQuery(
     ctx,
-    { scope: 'cloud-agent-next:session-history.hydrate' },
+    { scope: CLOUD_AGENT_NEXT_SESSION_HISTORY_HYDRATE_SCOPE },
     unavailable,
     signal
   );
@@ -204,7 +213,7 @@ export async function queryScopedOrganizationSessionMessagesPage(
   const organization = organizationId.toLowerCase();
   const query = await createScopedOrganizationQuery(
     ctx,
-    { scope: 'cloud-agent-next:org-session-history.hydrate', org: organization },
+    { scope: CLOUD_AGENT_NEXT_ORG_SESSION_HISTORY_HYDRATE_SCOPE, org: organization },
     unavailable,
     signal
   );
@@ -223,7 +232,7 @@ export async function queryScopedPreviewOptions(
 ): Promise<z.output<typeof workerPreviewOptionsSchema>> {
   const query = await createScopedBrowserQuery(
     ctx,
-    { scope: 'cloud-agent-next:preview-options.read' },
+    { scope: CLOUD_AGENT_NEXT_PREVIEW_OPTIONS_READ_SCOPE },
     unavailable,
     signal
   );

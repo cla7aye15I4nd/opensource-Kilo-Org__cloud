@@ -5,6 +5,10 @@ import { TRPCError } from '@trpc/server';
 import { z } from 'zod';
 import { readCloudAgentErrorFields } from '@kilocode/app-shared/cloud-agent-error';
 import {
+  CLOUD_AGENT_NEXT_HOSTED_WORKSPACE_SESSIONS_DELETE_PERSONAL_SCOPE,
+  CLOUD_AGENT_NEXT_SESSIONS_DELETE_SCOPE,
+} from '@kilocode/uts-contracts';
+import {
   createScopedCloudAgentClient,
   staleBrowserSession,
   type ScopedBrowserContext,
@@ -15,8 +19,8 @@ import {
 } from './scoped-browser-session';
 
 const HOSTED_WORKSPACE_SESSION_DELETE_SCOPE =
-  'cloud-agent-next:hosted-workspace-sessions.delete-personal';
-const SESSION_DELETE_SCOPE = 'cloud-agent-next:sessions.delete';
+  CLOUD_AGENT_NEXT_HOSTED_WORKSPACE_SESSIONS_DELETE_PERSONAL_SCOPE;
+const SESSION_DELETE_SCOPE = CLOUD_AGENT_NEXT_SESSIONS_DELETE_SCOPE;
 
 const hostedWorkspaceSessionDeleteOutputSchema = z.object({
   success: z.literal(true),

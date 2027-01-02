@@ -322,13 +322,37 @@ export function oidcClaimsOf(scope: string): { email: boolean } {
 
 export const KILO_API_CLOUD_AGENT_SESSIONS_READ_SCOPE = 'kilo-api:cloud-agent.sessions.read';
 export const KILO_API_CLOUD_AGENT_SESSIONS_WRITE_SCOPE = 'kilo-api:cloud-agent.sessions.write';
+export const KILO_API_CLOUD_AGENT_SESSION_HISTORY_HYDRATE_SCOPE =
+  'kilo-api:cloud-agent.session-history.hydrate';
+export const KILO_API_CLOUD_AGENT_ORG_SESSION_HISTORY_HYDRATE_SCOPE =
+  'kilo-api:cloud-agent.org-session-history.hydrate';
 /** The browser-session ticket scopes for one Cloud Agent session's stream and terminal. */
 export const CLOUD_AGENT_STREAM_TICKET_SCOPE = 'cloud-agent-next:stream';
 export const CLOUD_AGENT_TERMINAL_TICKET_SCOPE = 'cloud-agent-next:terminal';
 /** The control-token scope to read a Cloud Agent session. */
 export const CLOUD_AGENT_NEXT_SESSIONS_READ_SCOPE = 'cloud-agent-next:sessions.read';
+export const CLOUD_AGENT_NEXT_SESSIONS_WRITE_SCOPE = 'cloud-agent-next:sessions.write';
+export const CLOUD_AGENT_NEXT_SESSIONS_DELETE_SCOPE = 'cloud-agent-next:sessions.delete';
 /** The control-token scope to preview a Cloud Agent session. */
 export const CLOUD_AGENT_NEXT_SESSIONS_PREVIEW_SCOPE = 'cloud-agent-next:sessions.preview';
+export const CLOUD_AGENT_NEXT_ENVIRONMENT_BUILD_READ_SCOPE =
+  'cloud-agent-next:environment-build.read';
+export const CLOUD_AGENT_NEXT_PENDING_INTERACTIONS_READ_SCOPE =
+  'cloud-agent-next:pending-interactions.read';
+export const CLOUD_AGENT_NEXT_MESSAGE_RESULT_READ_SCOPE = 'cloud-agent-next:message-result.read';
+export const CLOUD_AGENT_NEXT_ORG_MESSAGE_RESULT_READ_SCOPE =
+  'cloud-agent-next:org-message-result.read';
+export const CLOUD_AGENT_NEXT_SESSION_HISTORY_HYDRATE_SCOPE =
+  'cloud-agent-next:session-history.hydrate';
+export const CLOUD_AGENT_NEXT_ORG_SESSION_HISTORY_HYDRATE_SCOPE =
+  'cloud-agent-next:org-session-history.hydrate';
+export const CLOUD_AGENT_NEXT_PREVIEW_OPTIONS_READ_SCOPE = 'cloud-agent-next:preview-options.read';
+export const CLOUD_AGENT_NEXT_ALLOCATION_OFFERS_READ_SCOPE =
+  'cloud-agent-next:allocation-offers.read';
+export const CLOUD_AGENT_NEXT_WORKTREES_DELETE_SOLE_SESSION_SCOPE =
+  'cloud-agent-next:worktrees.delete-sole-session';
+export const CLOUD_AGENT_NEXT_HOSTED_WORKSPACE_SESSIONS_DELETE_PERSONAL_SCOPE =
+  'cloud-agent-next:hosted-workspace-sessions.delete-personal';
 
 /**
  * The exact scopes of an extension grant for one selected organization's Cloud Agents. Kept in
@@ -336,7 +360,7 @@ export const CLOUD_AGENT_NEXT_SESSIONS_PREVIEW_SCOPE = 'cloud-agent-next:session
  * canonical list positionally.
  */
 export const KILO_EXTENSION_ORG_AGENT_SCOPES = [
-  'kilo-api:cloud-agent.org-session-history.hydrate',
+  KILO_API_CLOUD_AGENT_ORG_SESSION_HISTORY_HYDRATE_SCOPE,
   KILO_API_CLOUD_AGENT_SESSIONS_READ_SCOPE,
   KILO_API_CLOUD_AGENT_SESSIONS_WRITE_SCOPE,
 ] as const;
@@ -425,9 +449,9 @@ export const KILO_API_UTS_SCOPES = {
   ...KILO_API_INDEXING_SCOPES,
   hostedRepositoriesRead: `${KILO_API_AUDIENCE}:cloud-agent.repositories.read`,
   /** The mobile app's personal Cloud Agent history hydration (effectful first page). */
-  cloudAgentSessionHistoryHydrate: `${KILO_API_AUDIENCE}:cloud-agent.session-history.hydrate`,
+  cloudAgentSessionHistoryHydrate: KILO_API_CLOUD_AGENT_SESSION_HISTORY_HYDRATE_SCOPE,
   /** Organization Cloud Agent history hydration for a forwarded organization-bound grant. */
-  cloudAgentOrgSessionHistoryHydrate: `${KILO_API_AUDIENCE}:cloud-agent.org-session-history.hydrate`,
+  cloudAgentOrgSessionHistoryHydrate: KILO_API_CLOUD_AGENT_ORG_SESSION_HISTORY_HYDRATE_SCOPE,
   homeWidgetUse: KILO_API_HOME_WIDGET_SCOPE,
   cloudAgentPendingInteractionsRead: KILO_API_MOBILE_ORG_PENDING_INTERACTIONS_SCOPE,
   accountSecurityRead: `${KILO_API_AUDIENCE}:account-security.read`,
@@ -1056,7 +1080,7 @@ export const UTS_SCOPE_REGISTRY: Readonly<Record<string, UtsScopeEntry>> = {
     }
   ),
   // Effectful history hydration stays separate from passive session reads.
-  'kilo-api:cloud-agent.session-history.hydrate': firstPartyScope(
+  [KILO_API_CLOUD_AGENT_SESSION_HISTORY_HYDRATE_SCOPE]: firstPartyScope(
     KILO_API_AUDIENCE,
     [MOBILE, EXTENSION],
     {
@@ -1067,7 +1091,7 @@ export const UTS_SCOPE_REGISTRY: Readonly<Record<string, UtsScopeEntry>> = {
   // Organization history hydration is effectful like personal hydration but bound to the
   // forwarded grant's organization. The Worker requires the token's `org` claim and a matching
   // request organization; a personal grant may hold the scope but is refused on that route.
-  'kilo-api:cloud-agent.org-session-history.hydrate': firstPartyScope(
+  [KILO_API_CLOUD_AGENT_ORG_SESSION_HISTORY_HYDRATE_SCOPE]: firstPartyScope(
     KILO_API_AUDIENCE,
     [MOBILE, EXTENSION],
     {
@@ -1252,7 +1276,7 @@ export const UTS_SCOPE_REGISTRY: Readonly<Record<string, UtsScopeEntry>> = {
   // One control scope per Cloud Agent operation. A request that names no organization mints a
   // personal token; one that names its organization mints an organization-bound token, which the
   // mint validates as a membership and the Worker route checks against the request.
-  'cloud-agent-next:sessions.write': firstPartyScope('cloud-agent-next', [BFF, CLI], {
+  [CLOUD_AGENT_NEXT_SESSIONS_WRITE_SCOPE]: firstPartyScope('cloud-agent-next', [BFF, CLI], {
     requiresSession: true,
     browserSessionMint: true,
   }),
@@ -1264,24 +1288,24 @@ export const UTS_SCOPE_REGISTRY: Readonly<Record<string, UtsScopeEntry>> = {
     requiresSession: true,
     browserSessionMint: true,
   }),
-  'cloud-agent-next:sessions.delete': firstPartyScope('cloud-agent-next', [BFF, CLI], {
+  [CLOUD_AGENT_NEXT_SESSIONS_DELETE_SCOPE]: firstPartyScope('cloud-agent-next', [BFF, CLI], {
     requiresSession: true,
     browserSessionMint: true,
   }),
   // The caller's own personal environment's build status and logs.
-  'cloud-agent-next:environment-build.read': firstPartyScope('cloud-agent-next', [BFF], {
+  [CLOUD_AGENT_NEXT_ENVIRONMENT_BUILD_READ_SCOPE]: firstPartyScope('cloud-agent-next', [BFF], {
     requiresSession: true,
     browserSessionMint: true,
     browserSessionCoalescable: true,
   }),
-  'cloud-agent-next:pending-interactions.read': firstPartyScope('cloud-agent-next', [BFF], {
+  [CLOUD_AGENT_NEXT_PENDING_INTERACTIONS_READ_SCOPE]: firstPartyScope('cloud-agent-next', [BFF], {
     requiresSession: true,
     browserSessionMint: true,
     browserSessionCoalescable: true,
   }),
   // One stored send result (delivery, failure or queued state) of a personal session. It reads
   // DO-local history only and never starts or reconciles a sandbox.
-  'cloud-agent-next:message-result.read': firstPartyScope('cloud-agent-next', [BFF], {
+  [CLOUD_AGENT_NEXT_MESSAGE_RESULT_READ_SCOPE]: firstPartyScope('cloud-agent-next', [BFF], {
     requiresSession: true,
     browserSessionMint: true,
     browserSessionCoalescable: true,
@@ -1289,41 +1313,42 @@ export const UTS_SCOPE_REGISTRY: Readonly<Record<string, UtsScopeEntry>> = {
   // One page of a personal session's history. Effectful: a first read imports the session's
   // stored history from Session Ingest into the session's own store, bound to the session's
   // canonical owner. It never starts or reconciles a sandbox.
-  'cloud-agent-next:session-history.hydrate': firstPartyScope('cloud-agent-next', [BFF], {
+  [CLOUD_AGENT_NEXT_SESSION_HISTORY_HYDRATE_SCOPE]: firstPartyScope('cloud-agent-next', [BFF], {
     requiresSession: true,
     browserSessionMint: true,
     browserSessionCoalescable: true,
   }),
   // The Worker's preview host template for one personal session or worktree. It grants no preview
   // entry: opening one still needs the ticket. The organization-bound read keeps the legacy token.
-  'cloud-agent-next:preview-options.read': firstPartyScope('cloud-agent-next', [BFF], {
+  [CLOUD_AGENT_NEXT_PREVIEW_OPTIONS_READ_SCOPE]: firstPartyScope('cloud-agent-next', [BFF], {
     requiresSession: true,
     browserSessionMint: true,
     browserSessionCoalescable: true,
   }),
   // The sandbox allocation offers one tenant is shown before saving a choice. The grant names
   // that tenant: it is a preview read only, so it never reaches a build or a cost operation.
-  'cloud-agent-next:allocation-offers.read': firstPartyScope('cloud-agent-next', [BFF], {
+  [CLOUD_AGENT_NEXT_ALLOCATION_OFFERS_READ_SCOPE]: firstPartyScope('cloud-agent-next', [BFF], {
     requiresSession: true,
     orgRoles: 'any',
     browserSessionMint: true,
   }),
-  'cloud-agent-next:org-message-result.read': firstPartyScope('cloud-agent-next', [BFF], {
+  [CLOUD_AGENT_NEXT_ORG_MESSAGE_RESULT_READ_SCOPE]: firstPartyScope('cloud-agent-next', [BFF], {
     requiresSession: true,
     orgRoles: 'any',
     browserSessionMint: true,
   }),
   // Effectful organization history hydration: a first page may import stored history before it
   // is read. The grant names the organization; the Worker binds it to the request and session.
-  'cloud-agent-next:org-session-history.hydrate': firstPartyScope('cloud-agent-next', [BFF], {
+  [CLOUD_AGENT_NEXT_ORG_SESSION_HISTORY_HYDRATE_SCOPE]: firstPartyScope('cloud-agent-next', [BFF], {
     requiresSession: true,
     orgRoles: 'any',
     browserSessionMint: true,
   }),
-  'cloud-agent-next:worktrees.delete-sole-session': firstPartyScope('cloud-agent-next', [BFF], {
-    requiresSession: true,
-    browserSessionMint: true,
-  }),
+  [CLOUD_AGENT_NEXT_WORKTREES_DELETE_SOLE_SESSION_SCOPE]: firstPartyScope(
+    'cloud-agent-next',
+    [BFF],
+    { requiresSession: true, browserSessionMint: true }
+  ),
   [PERSONAL_RUNTIME_CONTROL_SCOPES.interruptSession]: personalRuntimeControlScope,
   [PERSONAL_RUNTIME_CONTROL_SCOPES.cancelQueuedMessage]: personalRuntimeControlScope,
   [PERSONAL_RUNTIME_CONTROL_SCOPES.answerQuestion]: personalRuntimeControlScope,
@@ -1331,7 +1356,7 @@ export const UTS_SCOPE_REGISTRY: Readonly<Record<string, UtsScopeEntry>> = {
   [PERSONAL_RUNTIME_CONTROL_SCOPES.answerPermission]: personalRuntimeControlScope,
   // Deletes one personal hosted workspace session and its owned descendants. The mint names no
   // organization, and the Worker refuses an organization session before any teardown.
-  'cloud-agent-next:hosted-workspace-sessions.delete-personal': firstPartyScope(
+  [CLOUD_AGENT_NEXT_HOSTED_WORKSPACE_SESSIONS_DELETE_PERSONAL_SCOPE]: firstPartyScope(
     'cloud-agent-next',
     [BFF],
     { requiresSession: true, browserSessionMint: true }

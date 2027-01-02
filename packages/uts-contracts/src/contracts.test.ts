@@ -101,9 +101,27 @@ import {
   BFF_RESOURCE_SCOPES,
   BROWSER_SESSION_COALESCABLE_SCOPES,
   BROWSER_SESSION_MINT_SCOPES,
+  CLOUD_AGENT_NEXT_ALLOCATION_OFFERS_READ_SCOPE,
+  CLOUD_AGENT_NEXT_ENVIRONMENT_BUILD_READ_SCOPE,
+  CLOUD_AGENT_NEXT_HOSTED_WORKSPACE_SESSIONS_DELETE_PERSONAL_SCOPE,
+  CLOUD_AGENT_NEXT_MESSAGE_RESULT_READ_SCOPE,
+  CLOUD_AGENT_NEXT_ORG_MESSAGE_RESULT_READ_SCOPE,
+  CLOUD_AGENT_NEXT_ORG_SESSION_HISTORY_HYDRATE_SCOPE,
+  CLOUD_AGENT_NEXT_PENDING_INTERACTIONS_READ_SCOPE,
+  CLOUD_AGENT_NEXT_PREVIEW_OPTIONS_READ_SCOPE,
+  CLOUD_AGENT_NEXT_SESSIONS_DELETE_SCOPE,
   CLOUD_AGENT_NEXT_SESSIONS_PREVIEW_SCOPE,
   CLOUD_AGENT_NEXT_SESSIONS_READ_SCOPE,
+  CLOUD_AGENT_NEXT_SESSIONS_WRITE_SCOPE,
+  CLOUD_AGENT_NEXT_SESSION_HISTORY_HYDRATE_SCOPE,
+  CLOUD_AGENT_NEXT_WORKTREES_DELETE_SOLE_SESSION_SCOPE,
   EVENT_SERVICE_SUBSCRIBE_SCOPE,
+  KILO_API_CLOUD_AGENT_ORG_SESSION_HISTORY_HYDRATE_SCOPE,
+  KILO_API_CLOUD_AGENT_SESSIONS_READ_SCOPE,
+  KILO_API_CLOUD_AGENT_SESSIONS_WRITE_SCOPE,
+  KILO_API_CLOUD_AGENT_SESSION_HISTORY_HYDRATE_SCOPE,
+  KILO_EXTENSION_ORG_AGENT_LEGACY_SCOPES,
+  KILO_EXTENSION_ORG_AGENT_SCOPES,
   KILO_MCP_AUDIENCE,
   KILO_MCP_CATALOG_INVOKE_SCOPE,
   KILO_MCP_CATALOG_READ_SCOPE,
@@ -468,6 +486,61 @@ describe('cloud-agent-next sessions.preview scope', () => {
     expect(entry?.allowedClients).toEqual([KILO_WEB_CLIENT_ID]);
     expect(entry?.requiresSession).toBe(true);
     expect(entry?.browserSessionMint).toBe(true);
+  });
+});
+
+describe('cloud-agent-next exported scopes', () => {
+  it('matches every exported constant to its canonical wire value and registry entry', () => {
+    expect(KILO_EXTENSION_ORG_AGENT_SCOPES).toEqual([
+      'kilo-api:cloud-agent.org-session-history.hydrate',
+      'kilo-api:cloud-agent.sessions.read',
+      'kilo-api:cloud-agent.sessions.write',
+    ]);
+    expect(KILO_EXTENSION_ORG_AGENT_LEGACY_SCOPES).toEqual([
+      'kilo-api:cloud-agent.sessions.read',
+      'kilo-api:cloud-agent.sessions.write',
+    ]);
+    const exportedScopes = [
+      [KILO_API_CLOUD_AGENT_SESSIONS_READ_SCOPE, 'kilo-api:cloud-agent.sessions.read'],
+      [KILO_API_CLOUD_AGENT_SESSIONS_WRITE_SCOPE, 'kilo-api:cloud-agent.sessions.write'],
+      [
+        KILO_API_CLOUD_AGENT_SESSION_HISTORY_HYDRATE_SCOPE,
+        'kilo-api:cloud-agent.session-history.hydrate',
+      ],
+      [
+        KILO_API_CLOUD_AGENT_ORG_SESSION_HISTORY_HYDRATE_SCOPE,
+        'kilo-api:cloud-agent.org-session-history.hydrate',
+      ],
+      [CLOUD_AGENT_NEXT_SESSIONS_READ_SCOPE, 'cloud-agent-next:sessions.read'],
+      [CLOUD_AGENT_NEXT_SESSIONS_WRITE_SCOPE, 'cloud-agent-next:sessions.write'],
+      [CLOUD_AGENT_NEXT_SESSIONS_DELETE_SCOPE, 'cloud-agent-next:sessions.delete'],
+      [CLOUD_AGENT_NEXT_ENVIRONMENT_BUILD_READ_SCOPE, 'cloud-agent-next:environment-build.read'],
+      [
+        CLOUD_AGENT_NEXT_PENDING_INTERACTIONS_READ_SCOPE,
+        'cloud-agent-next:pending-interactions.read',
+      ],
+      [CLOUD_AGENT_NEXT_MESSAGE_RESULT_READ_SCOPE, 'cloud-agent-next:message-result.read'],
+      [CLOUD_AGENT_NEXT_ORG_MESSAGE_RESULT_READ_SCOPE, 'cloud-agent-next:org-message-result.read'],
+      [CLOUD_AGENT_NEXT_SESSION_HISTORY_HYDRATE_SCOPE, 'cloud-agent-next:session-history.hydrate'],
+      [
+        CLOUD_AGENT_NEXT_ORG_SESSION_HISTORY_HYDRATE_SCOPE,
+        'cloud-agent-next:org-session-history.hydrate',
+      ],
+      [CLOUD_AGENT_NEXT_PREVIEW_OPTIONS_READ_SCOPE, 'cloud-agent-next:preview-options.read'],
+      [CLOUD_AGENT_NEXT_ALLOCATION_OFFERS_READ_SCOPE, 'cloud-agent-next:allocation-offers.read'],
+      [
+        CLOUD_AGENT_NEXT_WORKTREES_DELETE_SOLE_SESSION_SCOPE,
+        'cloud-agent-next:worktrees.delete-sole-session',
+      ],
+      [
+        CLOUD_AGENT_NEXT_HOSTED_WORKSPACE_SESSIONS_DELETE_PERSONAL_SCOPE,
+        'cloud-agent-next:hosted-workspace-sessions.delete-personal',
+      ],
+    ] as const;
+    for (const [scope, wireValue] of exportedScopes) {
+      expect(scope).toBe(wireValue);
+      expect(UTS_SCOPE_REGISTRY[scope]).toBeDefined();
+    }
   });
 });
 

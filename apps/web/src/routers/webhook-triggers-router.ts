@@ -1,4 +1,7 @@
-import { KILO_API_UTS_SCOPES } from '@kilocode/uts-contracts';
+import {
+  CLOUD_AGENT_NEXT_ALLOCATION_OFFERS_READ_SCOPE,
+  KILO_API_UTS_SCOPES,
+} from '@kilocode/uts-contracts';
 import { webhookBodySchema } from '@kilocode/worker-utils/webhook-body-validation';
 import {
   formatTriggerConfigIssues,
@@ -761,7 +764,7 @@ async function resolveTriggerSandboxCapabilities(
     const query = await createScopedOrganizationQuery(
       ctx,
       {
-        scope: 'cloud-agent-next:allocation-offers.read',
+        scope: CLOUD_AGENT_NEXT_ALLOCATION_OFFERS_READ_SCOPE,
         org,
       },
       unavailable

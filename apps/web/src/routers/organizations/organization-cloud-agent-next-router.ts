@@ -6,6 +6,10 @@ import {
 } from '@kilocode/web-shared/lib/trpc/init';
 import { sandboxSelectionCapabilitiesSchema } from '@kilocode/worker-utils/sandbox-allocation';
 import {
+  CLOUD_AGENT_NEXT_ORG_MESSAGE_RESULT_READ_SCOPE,
+  CLOUD_AGENT_NEXT_ORG_SESSION_HISTORY_HYDRATE_SCOPE,
+} from '@kilocode/uts-contracts';
+import {
   createCloudAgentNextClient,
   createCloudAgentNextClientForModel,
   rethrowCloudAgentError,
@@ -1176,7 +1180,7 @@ export const organizationCloudAgentNextRouter = createTRPCRouter({
         const query = await createScopedOrganizationQuery(
           ctx,
           {
-            scope: 'cloud-agent-next:org-message-result.read',
+            scope: CLOUD_AGENT_NEXT_ORG_MESSAGE_RESULT_READ_SCOPE,
             org: organizationId,
           },
           unavailable
@@ -1989,7 +1993,7 @@ export const organizationCloudAgentNextRouter = createTRPCRouter({
           createScopedOrganizationQuery(
             ctx,
             {
-              scope: 'cloud-agent-next:org-session-history.hydrate',
+              scope: CLOUD_AGENT_NEXT_ORG_SESSION_HISTORY_HYDRATE_SCOPE,
               org: input.organizationId.toLowerCase(),
             },
             sessionMessagesUnavailableError,

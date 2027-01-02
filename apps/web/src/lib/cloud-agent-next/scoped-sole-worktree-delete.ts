@@ -1,6 +1,7 @@
 import 'server-only';
 import { TRPCError } from '@trpc/server';
 import type { TRPCContext } from '@kilocode/web-shared/lib/trpc/init';
+import { CLOUD_AGENT_NEXT_WORKTREES_DELETE_SOLE_SESSION_SCOPE } from '@kilocode/uts-contracts';
 import { deleteWorktreeOutputSchema } from './cloud-agent-client';
 import {
   assertCurrentBrowserAuthority,
@@ -9,7 +10,7 @@ import {
   resolveScopedBrowserSession,
 } from './scoped-browser-session';
 
-const scope = 'cloud-agent-next:worktrees.delete-sole-session';
+const scope = CLOUD_AGENT_NEXT_WORKTREES_DELETE_SOLE_SESSION_SCOPE;
 
 type BrowserContext = Pick<
   TRPCContext,

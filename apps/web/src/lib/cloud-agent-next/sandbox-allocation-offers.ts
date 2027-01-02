@@ -10,6 +10,7 @@ import {
   type SandboxSelectionCapabilities,
 } from '@kilocode/worker-utils/sandbox-allocation';
 import { readCloudAgentErrorFields } from '@kilocode/app-shared/cloud-agent-error';
+import { CLOUD_AGENT_NEXT_ALLOCATION_OFFERS_READ_SCOPE } from '@kilocode/uts-contracts';
 import type { TRPCContext } from '@kilocode/web-shared/lib/trpc/init';
 import {
   createCloudAgentNextClient,
@@ -32,7 +33,7 @@ import {
  */
 
 type SandboxRepositoryType = NonNullable<GetSandboxSelectionOptionsInput['repositoryType']>;
-const ALLOCATION_OFFERS_SCOPE = 'cloud-agent-next:allocation-offers.read';
+const ALLOCATION_OFFERS_SCOPE = CLOUD_AGENT_NEXT_ALLOCATION_OFFERS_READ_SCOPE;
 export type SandboxOffersContext = Pick<
   TRPCContext,
   | 'user'
