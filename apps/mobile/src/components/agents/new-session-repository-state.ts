@@ -4,6 +4,10 @@ import {
   CODE_REVIEW_PLATFORMS,
 } from '@kilocode/app-shared/code-review';
 import {
+  formatRepositoryIdentityKey,
+  normalizeRepoFullName,
+} from '@kilocode/app-shared/git-url-project';
+import {
   isBitbucketRepositoryFailureStatus,
   isBitbucketRepositoryUnlistedStatus,
 } from '@kilocode/app-shared/integrations-errors';
@@ -310,12 +314,18 @@ export function detectRepositoryPlatform(
  * so a branch chosen for one can never be read back for the other.
  */
 export function repositoryIdentityKey(repository: NewSessionRepository): string {
-  return [
-    repository.platform,
-    repository.fullName,
-    repository.workspaceUuid ?? '',
-    repository.repositoryUuid ?? '',
-  ].join('\n');
+  if (
+    repository.platform === 'bitbucket' &&
+    (!repository.workspaceUuid || !repository.repositoryUuid)
+  ) {
+    return `bitbucket:${normalizeRepoFullName(repository.fullName)}`;
+  }
+  return formatRepositoryIdentityKey({
+    platform: repository.platform,
+    repoFullName: repository.fullName,
+    bitbucketWorkspaceUuid: repository.workspaceUuid,
+    bitbucketRepositoryUuid: repository.repositoryUuid,
+  });
 }
 
 /**

@@ -5,10 +5,15 @@ import {
 } from '@kilocode/app-shared/agent-profile';
 export { isReservedEnvironmentKey };
 import {
+  formatRepositoryIdentityKey,
   gitUrlHost,
+  normalizeBitbucketUuid,
+  normalizeGitlabCloneUrl,
+  normalizeRepoFullName,
   parseGitRemoteUrl,
   stripGitSuffix,
 } from '@kilocode/app-shared/git-url-project';
+export { normalizeBitbucketUuid, normalizeGitlabCloneUrl, normalizeRepoFullName };
 import { gitlabProjectPathSchema } from '@kilocode/worker-utils/cloud-agent-authority';
 import { parseGitLabCloneUrl } from '@kilocode/worker-utils/gitlab-url';
 
@@ -452,21 +457,6 @@ export function validateEnvironmentVarCount(total: number): void {
 
 const uuidSchema = z.uuid();
 
-/** GitHub repository identity is trimmed and lowercased before comparison. */
-export function normalizeRepoFullName(repoFullName: string): string {
-  return repoFullName.trim().toLowerCase();
-}
-
-/** GitLab identity is the clone URL, trimmed before comparison. */
-export function normalizeGitlabCloneUrl(cloneUrl: string): string {
-  return cloneUrl.trim();
-}
-
-/** Bitbucket UUID identity is lowercased before storage and comparison. */
-export function normalizeBitbucketUuid(uuid: string): string {
-  return uuid.toLowerCase();
-}
-
 /** Project path derived from the GitLab clone URL when present, preserving original case. */
 export function gitlabProjectPath(
   repoFullName: string,
@@ -502,19 +492,15 @@ export type EnvironmentRepositoryKeyInput = {
 
 /** Canonical identity key shared by server duplicate validation and web selection. */
 export function environmentRepositoryKey(repository: EnvironmentRepositoryKeyInput): string {
-  switch (repository.platform) {
-    case 'github':
-      return `github:${normalizeRepoFullName(repository.repoFullName)}`;
-    case 'gitlab':
-      return `gitlab:${normalizeRepoFullName(
-        gitlabProjectPath(repository.repoFullName, repository.gitlabCloneUrl)
-      )}`;
-    case 'bitbucket': {
-      const workspace = normalizeBitbucketUuid(repository.bitbucketWorkspaceUuid ?? '');
-      const repositoryUuid = normalizeBitbucketUuid(repository.bitbucketRepositoryUuid ?? '');
-      return `bitbucket:${workspace}:${repositoryUuid}`;
-    }
-  }
+  return formatRepositoryIdentityKey({
+    platform: repository.platform,
+    repoFullName:
+      repository.platform === 'gitlab'
+        ? gitlabProjectPath(repository.repoFullName, repository.gitlabCloneUrl)
+        : repository.repoFullName,
+    bitbucketWorkspaceUuid: repository.bitbucketWorkspaceUuid,
+    bitbucketRepositoryUuid: repository.bitbucketRepositoryUuid,
+  });
 }
 
 /**

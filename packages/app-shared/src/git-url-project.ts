@@ -229,6 +229,43 @@ export function extractRepoFromGitUrl(gitUrl: string | null | undefined): string
   return stripGitSuffixFromSegments(segments) ?? undefined;
 }
 
+export type RepositoryIdentityKeyInput = {
+  platform: GitUrlPlatform;
+  repoFullName: string;
+  bitbucketWorkspaceUuid?: string | null;
+  bitbucketRepositoryUuid?: string | null;
+};
+
+/** GitHub repository identity is trimmed and lowercased before comparison. */
+export function normalizeRepoFullName(repoFullName: string): string {
+  return repoFullName.trim().toLowerCase();
+}
+
+/** GitLab clone URL identity is trimmed before comparison. */
+export function normalizeGitlabCloneUrl(cloneUrl: string): string {
+  return cloneUrl.trim();
+}
+
+/** Bitbucket UUID identity is lowercased before storage and comparison. */
+export function normalizeBitbucketUuid(uuid: string): string {
+  return uuid.toLowerCase();
+}
+
+/** Canonical repository identity key shared by server validation and client state. */
+export function formatRepositoryIdentityKey(repository: RepositoryIdentityKeyInput): string {
+  switch (repository.platform) {
+    case 'github':
+      return `github:${normalizeRepoFullName(repository.repoFullName)}`;
+    case 'gitlab':
+      return `gitlab:${normalizeRepoFullName(repository.repoFullName)}`;
+    case 'bitbucket': {
+      const workspace = normalizeBitbucketUuid(repository.bitbucketWorkspaceUuid ?? '');
+      const repositoryUuid = normalizeBitbucketUuid(repository.bitbucketRepositoryUuid ?? '');
+      return `bitbucket:${workspace}:${repositoryUuid}`;
+    }
+  }
+}
+
 /** Build the web browse URL for a repository, preserving its provider path shape. */
 export function buildRepoBrowseUrl(gitUrl: string | null | undefined): string | undefined {
   if (!gitUrl) return undefined;

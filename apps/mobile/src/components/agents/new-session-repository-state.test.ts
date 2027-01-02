@@ -299,6 +299,37 @@ describe('repositoryIdentityKey', () => {
       repositoryIdentityKey(bitbucket('team/repo', 'ws-2', 'id-2'))
     );
   });
+
+  it('normalizes provider paths and Bitbucket uuid casing', () => {
+    expect(repositoryIdentityKey(github('  Owner/Repo '))).toBe(
+      repositoryIdentityKey(github('owner/repo'))
+    );
+    expect(repositoryIdentityKey(gitlab('  Group/Sub/Project '))).toBe(
+      repositoryIdentityKey(gitlab('group/sub/project'))
+    );
+    expect(repositoryIdentityKey(bitbucket('team/repo', 'WS-1', 'ID-1'))).toBe(
+      repositoryIdentityKey(bitbucket('team/repo', 'ws-1', 'id-1'))
+    );
+  });
+
+  it('keeps a Bitbucket row stable across a rename when its uuids match', () => {
+    expect(repositoryIdentityKey(bitbucket('old/repo', 'WS-1', 'ID-1'))).toBe(
+      repositoryIdentityKey(bitbucket('new/repo', 'ws-1', 'id-1'))
+    );
+  });
+
+  it('falls back to the normalized full name when a Bitbucket uuid is missing', () => {
+    const row: NewSessionRepository = {
+      platform: 'bitbucket',
+      fullName: '  Team/Repo ',
+      isPrivate: false,
+      workspaceUuid: 'ws-1',
+    };
+    expect(repositoryIdentityKey(row)).toBe('bitbucket:team/repo');
+    expect(repositoryIdentityKey(row)).not.toBe(
+      repositoryIdentityKey(bitbucket('team/repo', 'ws-1', 'id-1'))
+    );
+  });
 });
 
 describe('new-session branch state', () => {
