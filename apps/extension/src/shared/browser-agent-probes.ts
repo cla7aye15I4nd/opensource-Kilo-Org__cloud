@@ -6,6 +6,7 @@ import {
   sensitiveReasonForField,
 } from './browser-agent-checks';
 import type { SensitiveFieldKind } from './browser-agent-checks';
+import { isTargetedBrowserTool } from './browser-tool-capabilities';
 import type { BrowserToolPageSession } from './browser-tool-snapshot';
 import {
   readIsolatedFocusProbe,
@@ -1884,16 +1885,6 @@ export const TARGET_ARGUMENT_KEYS = [
   'endTarget',
 ] as const;
 
-/** The tools whose target element decides whether the step is sensitive. */
-const TARGETED_TOOLS: ReadonlySet<string> = new Set([
-  'browser_click',
-  'browser_drag',
-  'browser_fill_form',
-  'browser_press_key',
-  'browser_select_option',
-  'browser_type',
-]);
-
 /**
  * The targets a call will type into or click. For targeted tools this collects
  * the non-empty `target`, legacy `ref`/`selector`, and `startTarget`/`endTarget`
@@ -1906,7 +1897,7 @@ export const sensitiveTargetsOf = (
   toolName: string,
   args: Record<string, unknown>
 ): readonly string[] =>
-  TARGETED_TOOLS.has(toolName) ? targetArgumentsOf(args, TARGET_ARGUMENT_KEYS) : [];
+  isTargetedBrowserTool(toolName) ? targetArgumentsOf(args, TARGET_ARGUMENT_KEYS) : [];
 
 /**
  * Whether a frame holds any field the sensitive gate protects. `browser_evaluate`

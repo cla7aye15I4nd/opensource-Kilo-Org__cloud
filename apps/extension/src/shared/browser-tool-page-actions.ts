@@ -31,37 +31,11 @@ import type {
 import type { WebMcpToolCallEvent } from './agent-conversation';
 import { buildWebMcpToolDefinitions, readableWebMcpTools } from './web-mcp-tools';
 
-/**
- * The eleven upstream Playwright MCP page and lifecycle tools the debugger
- * backend implements. Names are upstream names (no `kilo_` prefix); the
- * executor maps a model-facing `kilo_browser_*` call onto one of these.
- * `browser_webmcp_list` lives only here, so its discovery hook and origin
- * scoping apply to every caller.
- */
-export const PAGE_BROWSER_TOOL_NAMES = [
-  'browser_close',
-  'browser_evaluate',
-  'browser_file_upload',
-  'browser_handle_dialog',
-  'browser_navigate',
-  'browser_navigate_back',
-  'browser_resize',
-  'browser_run_code_unsafe',
-  'browser_tabs',
-  'browser_webmcp_call',
-  'browser_webmcp_list',
-] as const;
-
-export type PageBrowserToolName = (typeof PAGE_BROWSER_TOOL_NAMES)[number];
-
-const PAGE_BROWSER_TOOL_NAME_SET: ReadonlySet<string> = new Set(PAGE_BROWSER_TOOL_NAMES);
+export { PAGE_BROWSER_TOOL_NAMES, isPageBrowserToolName } from './browser-tool-capabilities';
+export type { PageBrowserToolName } from './browser-tool-capabilities';
 
 const toUpstreamToolName = (name: string): string =>
   name.startsWith(KILO_BROWSER_TOOL_PREFIX) ? name.slice(KILO_BROWSER_TOOL_PREFIX.length) : name;
-
-/** Accepts either the upstream name (`browser_navigate`) or the model-facing `kilo_` name. */
-export const isPageBrowserToolName = (name: string): boolean =>
-  PAGE_BROWSER_TOOL_NAME_SET.has(toUpstreamToolName(name));
 
 /** The agent has no target tab (closed, or never selected). Reported, never thrown. */
 export const BROWSER_TOOL_NO_SELECTED_TAB_ERROR =

@@ -1225,6 +1225,12 @@ describe('browser tool session', () => {
         '[log] after same-origin navigation',
       ].join('\n'),
     });
+    await expect(
+      session.callTool('browser_console_messages', { filename: 'console.txt' })
+    ).resolves.toMatchObject({
+      ok: true,
+      value: expect.stringContaining('console.txt') as unknown,
+    });
 
     log('before cross-origin navigation');
     debuggerApi.emitEvent(7, 'Page.frameNavigated', {
@@ -1352,8 +1358,8 @@ describe('browser tool session', () => {
     });
 
     const result = await session.callTool('kilo_browser_network_request', {
-      number: 1,
-      part: 'body',
+      index: 1,
+      part: 'response-body',
     });
 
     const text = JSON.stringify(result);
@@ -1380,8 +1386,8 @@ describe('browser tool session', () => {
     });
 
     const result = await session.callTool('kilo_browser_network_request', {
-      number: 1,
-      part: 'body',
+      index: 1,
+      part: 'response-body',
     });
 
     const text = JSON.stringify(result);
@@ -1536,7 +1542,11 @@ describe('browser tool session', () => {
       ok: false,
     });
     await expect(
-      session.callTool('kilo_browser_network_request', { part: 'body', requestId: 'api-a' }, scope)
+      session.callTool(
+        'kilo_browser_network_request',
+        { part: 'response-body', requestId: 'api-a' },
+        scope
+      )
     ).resolves.toStrictEqual({
       error: 'No matching network request. List the network requests for the numbered list.',
       ok: false,
@@ -1784,7 +1794,7 @@ describe('browser tool session', () => {
     await expect(
       session.callTool(
         'kilo_browser_network_request',
-        { part: 'body', requestId: 'failed-post' },
+        { part: 'response-body', requestId: 'failed-post' },
         scope
       )
     ).resolves.toStrictEqual(noMatch);
@@ -4294,6 +4304,23 @@ describe('browser tool session scripting backend', () => {
     );
   });
 
+  it('ignores non-contract target and depth arguments on scripting find', async () => {
+    const dom = new JSDOM('<body><button id="go">Go</button><p>idle</p></body>');
+    const { session } = createExecutingScriptingSession();
+
+    await withPageGlobals(
+      { document: dom.window.document, location: dom.window.location, window: dom.window },
+      async () => {
+        await expect(
+          session.callTool('browser_find', { depth: 0, target: '#missing', text: 'go' })
+        ).resolves.toMatchObject({
+          ok: true,
+          value: expect.stringContaining('Found 1 matching line(s)') as unknown,
+        });
+      }
+    );
+  });
+
   it('keeps the snapshot refs after a find, which only adds its own', async () => {
     const dom = new JSDOM('<body><button id="go">Go</button><p>idle</p></body>');
     const { session } = createExecutingScriptingSession();
@@ -4644,7 +4671,7 @@ describe('browser tool session scripting backend', () => {
     await withPageGlobals(globals, async () => {
       await expect(
         session.callTool('kilo_browser_fill_form', {
-          fields: [{ name: 'email', target: '#name', type: 'text', value: 'ada@example.com' }],
+          fields: [{ name: 'email', target: '#name', type: 'textbox', value: 'ada@example.com' }],
         })
       ).resolves.toStrictEqual({
         ok: true,
@@ -4714,6 +4741,28 @@ describe('browser tool session scripting backend', () => {
 
     // The fake tabs API has no captureVisibleTab; reaching that error proves the arguments schema accepted webp.
     expect(result).toStrictEqual({ error: 'Viewport screenshot API is unavailable.', ok: false });
+  });
+
+  it('reports the device-scale limitation when screenshot scale is device', async () => {
+    const scriptingApi = createScriptingApi();
+    const tabsApi = createTabsApi();
+
+    const session = createBrowserToolSession({
+      scriptingApi: scriptingApi.api,
+      tabId: 7,
+      tabsApi: {
+        ...tabsApi.api,
+        captureTab: () => `data:image/png;base64,${pngOfSize(10, 10)}`,
+      },
+    });
+
+    const result = await session.callTool('kilo_browser_take_screenshot', {
+      element: 'Page',
+      scale: 'device',
+    });
+
+    expect(result).toMatchObject({ ok: true });
+    expect(JSON.stringify(result)).toContain('scale=device');
   });
 
   it('waits for a bounded time through the injected page code', async () => {

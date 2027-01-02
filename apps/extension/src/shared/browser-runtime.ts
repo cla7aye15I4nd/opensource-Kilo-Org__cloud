@@ -5996,7 +5996,6 @@ export const createBrowserRuntime = ({
           if (
             stepToolName === 'browser_navigate' ||
             stepToolName === 'browser_navigate_back' ||
-            stepToolName === 'browser_reload' ||
             (stepToolName === 'browser_tabs' && stepArgumentsRecord['action'] === 'new')
           ) {
             navigateExpectation = {

@@ -10,8 +10,6 @@ import { TAB_TAKEN_ERROR } from './browser-caller';
 import {
   applyAgentSnapshotLine,
   createSensitiveValueMasker,
-  dropPathsSchema,
-  dropTargetSchema,
   MASKED_VALUE,
   maskSnapshotLineName,
   originPatternMatches,
@@ -20,7 +18,6 @@ import {
   toBrowserOrigin,
   truncatePreservingMask,
   webMcpCallArgumentError,
-  webMcpCallArgumentsSchema,
 } from './browser-agent-checks';
 import type { SensitiveValueMaskOptions } from './browser-agent-checks';
 import { runIsolatedAgentProbe } from './browser-agent-isolated-probe-script';
@@ -39,6 +36,30 @@ import {
 import type { IsolatedAgentProbe, IsolatedFrameTree } from './browser-agent-isolated-probe';
 import type { AgentFrameInventory } from './browser-agent-frames';
 import { spliceScriptingFrames } from './browser-tool-scripting-frames';
+import {
+  browserClickArgumentsSchema,
+  browserConsoleMessagesArgumentsSchema,
+  browserDropArgumentsSchema,
+  browserEvaluateArgumentsSchema,
+  browserFillFormArgumentsSchema,
+  browserFindArgumentsSchema,
+  browserHandleDialogArgumentsSchema,
+  browserHoverArgumentsSchema,
+  browserNavigateArgumentsSchema,
+  browserNetworkRequestArgumentsSchema,
+  browserPressKeyArgumentsSchema,
+  browserResizeArgumentsSchema,
+  browserSelectOptionArgumentsSchema,
+  browserSnapshotArgumentsSchema,
+  browserTakeScreenshotArgumentsSchema,
+  browserTypeArgumentsSchema,
+  browserWaitForArgumentsSchema,
+  webMcpCallArgumentsSchema,
+} from './browser-tool-arguments';
+import {
+  FIREFOX_PLATFORM_LIMIT,
+  getFirefoxUnsupportedToolError,
+} from './browser-tool-capabilities';
 import { KILO_BROWSER_TOOL_PREFIX, toKiloBrowserToolName } from './browser-tool-contract';
 import { BROWSER_TOOL_DIALOG_OPEN_ERROR, BrowserToolDialogOpenError } from './browser-tool-dialog';
 import {
@@ -50,6 +71,7 @@ import {
 import { compileSearchPattern, UNSAFE_PATTERN_PROBLEM } from './browser-tool-search-pattern';
 import {
   buildDomAriaSnapshotFunction,
+  describeUnsupportedFilename,
   MAX_BROWSER_TOOL_FIND_LINES,
   MAX_BROWSER_TOOL_FULL_NAME_LENGTH,
   MAX_BROWSER_TOOL_NAME_LENGTH,
@@ -83,6 +105,9 @@ import type {
   WebMcpToolDescriptor,
 } from './tab-debugger';
 
+export { FIREFOX_PLATFORM_LIMIT, getFirefoxUnsupportedToolError };
+export { FIREFOX_UNSUPPORTED_BROWSER_TOOLS } from './browser-tool-capabilities';
+
 /**
  * Buffered console messages one session keeps. N = 200: the largest
  * `browser_console_messages` payload a model reads is far below this, and a
@@ -113,45 +138,6 @@ const MAX_BROWSER_TOOL_RETIRED_ID_COUNT = 512;
 const MAX_BROWSER_TOOL_RETIRED_DOCUMENT_COUNT = 64;
 /** Text characters kept per console message, so one huge log line cannot dominate the buffer. */
 export const MAX_BROWSER_TOOL_MESSAGE_TEXT_LENGTH = 4000;
-
-/**
- * Why the debugger-only tools cannot run where `chrome.debugger` is missing.
- * Firefox exposes no CDP, so console, network, dialog, file-chooser,
- * drag-and-drop and model-authored Playwright-code tools have no scripting
- * equivalent. A drag needs trusted input: page-dispatched mouse events never
- * start an HTML drag operation, so a scripted drag would report success with
- * no effect.
- */
-export const FIREFOX_PLATFORM_LIMIT = 'this browser exposes no debugger protocol';
-
-const FIREFOX_UNSUPPORTED_BROWSER_TOOL_BASE_NAMES = [
-  'browser_console_messages',
-  'browser_drag',
-  'browser_network_requests',
-  'browser_network_request',
-  'browser_handle_dialog',
-  'browser_file_upload',
-  'browser_run_code_unsafe',
-] as const;
-
-/** The model-facing names of the tools Firefox cannot express through the scripting API. */
-export const FIREFOX_UNSUPPORTED_BROWSER_TOOLS: readonly string[] =
-  FIREFOX_UNSUPPORTED_BROWSER_TOOL_BASE_NAMES.map(baseName => toKiloBrowserToolName(baseName));
-
-/**
- * The tool error the scripting backend returns for a tool the platform cannot
- * express, or `undefined` when the tool has a scripting implementation.
- * Accepts the model-facing `kilo_browser_*` name or the upstream `browser_*`
- * one and names the tool the way the caller did, so a CLI model reads the
- * `browser_*` name it called.
- */
-export const getFirefoxUnsupportedToolError = (tool: string): string | undefined => {
-  const name = tool.startsWith(KILO_BROWSER_TOOL_PREFIX) ? tool : toKiloBrowserToolName(tool);
-
-  return FIREFOX_UNSUPPORTED_BROWSER_TOOLS.includes(name)
-    ? `${tool} is not available in Firefox: ${FIREFOX_PLATFORM_LIMIT}.`
-    : undefined;
-};
 
 /** Longest wait_for/text poll the scripting backend runs before it reports a timeout. */
 export const MAX_BROWSER_TOOL_WAIT_MS = 15_000;
@@ -1574,85 +1560,6 @@ const resolveScriptingTarget = (
   };
 };
 
-const browserToolTargetArgsSchema = z.object({ target: z.string().min(1) });
-const browserToolSnapshotArgsSchema = z.object({
-  boxes: z.boolean().optional(),
-  depth: z.number().int().nonnegative().optional(),
-  filename: z.string().optional(),
-  target: z.string().optional(),
-});
-const browserToolFindArgsSchema = z.object({
-  depth: z.number().int().nonnegative().optional(),
-  regex: z.string().optional(),
-  target: z.string().optional(),
-  text: z.string().optional(),
-});
-const browserToolWaitForArgsSchema = z.object({
-  text: z.string().optional(),
-  textGone: z.string().optional(),
-  time: z.number().nonnegative().optional(),
-});
-const browserToolEvaluateArgsSchema = z.object({
-  element: z.string().optional(),
-  filename: z.string().optional(),
-  function: z.string().min(1),
-  target: z.string().optional(),
-});
-const browserToolClickArgsSchema = z.object({
-  button: z.enum(['left', 'middle', 'right']).optional(),
-  doubleClick: z.boolean().optional(),
-  element: z.string().optional(),
-  modifiers: z.array(z.string()).optional(),
-  target: z.string().min(1),
-});
-const browserToolTypeArgsSchema = z.object({
-  element: z.string().optional(),
-  slowly: z.boolean().optional(),
-  submit: z.boolean().optional(),
-  target: z.string().min(1),
-  text: z.string(),
-});
-const browserToolDropArgsSchema = z.object({
-  data: z.record(z.string(), z.string()).optional(),
-  paths: dropPathsSchema.optional(),
-  target: dropTargetSchema,
-});
-const browserToolFillFormArgsSchema = z.object({
-  fields: z.array(
-    z.object({
-      name: z.string(),
-      target: z.string().min(1),
-      type: z.string(),
-      value: z.union([z.string(), z.number(), z.boolean()]).optional(),
-    })
-  ),
-});
-const browserToolSelectOptionArgsSchema = z.object({
-  target: z.string().min(1),
-  values: z.array(z.string()).min(1),
-});
-const browserToolPressKeyArgsSchema = z.object({ key: z.string().min(1) });
-const browserToolNavigateArgsSchema = z.object({ url: z.string().min(1) });
-const browserToolResizeArgsSchema = z.object({ height: z.number(), width: z.number() });
-const browserToolConsoleMessagesArgsSchema = z.object({
-  all: z.boolean().optional(),
-  level: z.enum(['debug', 'error', 'info', 'warning']).optional(),
-});
-const browserToolHandleDialogArgsSchema = z.object({
-  accept: z.boolean(),
-  promptText: z.string().optional(),
-});
-const browserToolNetworkRequestArgsSchema = z.object({
-  number: z.number().int().positive().optional(),
-  part: z.enum(['body', 'request', 'response']).optional(),
-  requestId: z.string().optional(),
-});
-const browserToolScreenshotArgsSchema = z.object({
-  filename: z.string().optional(),
-  fullPage: z.boolean().optional(),
-  target: z.string().optional(),
-  type: z.enum(['jpeg', 'png', 'webp']).optional(),
-});
 const MAX_SCRIPTING_SNAPSHOT_DEPTH = 10_000;
 const scriptingSnapshotLineSchema = z.object({
   attributes: z.string().optional(),
@@ -4481,19 +4388,22 @@ export const createBrowserToolSession = ({
     args: Record<string, unknown>
   ): Promise<BrowserToolCallResult> => {
     if (baseName === 'browser_console_messages') {
-      const parsed = browserToolConsoleMessagesArgsSchema.safeParse(args);
+      const parsed = browserConsoleMessagesArgumentsSchema.safeParse(args);
 
       if (!parsed.success) {
         return { error: 'browser_console_messages arguments were invalid.', ok: false };
       }
 
-      return {
-        ok: true,
-        value: formatConsoleMessages(
-          readConsoleMessages({ all: parsed.data.all === true }),
-          parsed.data.level ?? 'info'
-        ),
-      };
+      const text = formatConsoleMessages(
+        readConsoleMessages({ all: parsed.data.all === true }),
+        parsed.data.level ?? 'info'
+      );
+      const note =
+        parsed.data.filename === undefined
+          ? ''
+          : `\n\n${describeUnsupportedFilename(parsed.data.filename)}`;
+
+      return { ok: true, value: `${text}${note}` };
     }
 
     if (baseName === 'browser_network_requests') {
@@ -4501,15 +4411,15 @@ export const createBrowserToolSession = ({
     }
 
     if (baseName === 'browser_network_request') {
-      const parsed = browserToolNetworkRequestArgsSchema.safeParse(args);
+      const parsed = browserNetworkRequestArgumentsSchema.safeParse(args);
 
       if (!parsed.success) {
         return { error: 'browser_network_request arguments were invalid.', ok: false };
       }
 
       const requests = [...networkById.values()];
-      const byNumber =
-        parsed.data.number === undefined ? undefined : requests[parsed.data.number - 1];
+      const position = parsed.data.index ?? parsed.data.number;
+      const byNumber = position === undefined ? undefined : requests[position - 1];
       const byId =
         parsed.data.requestId === undefined ? undefined : networkById.get(parsed.data.requestId);
       const request = byId ?? byNumber;
@@ -4523,7 +4433,7 @@ export const createBrowserToolSession = ({
 
       let detail = formatNetworkRequestDetail(request);
 
-      if (parsed.data.part === 'body') {
+      if (parsed.data.part === 'response-body') {
         try {
           const body = await send('Network.getResponseBody', { requestId: request.requestId });
           const parsedBody = networkBodySchema.safeParse(body);
@@ -4539,11 +4449,16 @@ export const createBrowserToolSession = ({
         }
       }
 
-      return { ok: true, value: detail };
+      const note =
+        parsed.data.filename === undefined
+          ? ''
+          : `\n\n${describeUnsupportedFilename(parsed.data.filename)}`;
+
+      return { ok: true, value: `${detail}${note}` };
     }
 
     if (baseName === 'browser_handle_dialog') {
-      const parsed = browserToolHandleDialogArgsSchema.safeParse(args);
+      const parsed = browserHandleDialogArgumentsSchema.safeParse(args);
 
       if (!parsed.success) {
         return { error: 'browser_handle_dialog needs an accept argument.', ok: false };
@@ -4607,7 +4522,7 @@ export const createBrowserToolSession = ({
 
     switch (baseName) {
       case 'browser_click': {
-        const parsed = browserToolClickArgsSchema.safeParse(args);
+        const parsed = browserClickArgumentsSchema.safeParse(args);
 
         if (!parsed.success) {
           return { error: 'browser_click needs a target and valid options.', ok: false };
@@ -4633,7 +4548,7 @@ export const createBrowserToolSession = ({
       }
 
       case 'browser_drop': {
-        const parsed = browserToolDropArgsSchema.safeParse(args);
+        const parsed = browserDropArgumentsSchema.safeParse(args);
 
         if (!parsed.success) {
           return { error: 'browser_drop needs a target and data or paths.', ok: false };
@@ -4661,7 +4576,7 @@ export const createBrowserToolSession = ({
       }
 
       case 'browser_evaluate': {
-        const parsed = browserToolEvaluateArgsSchema.safeParse(args);
+        const parsed = browserEvaluateArgumentsSchema.safeParse(args);
 
         if (!parsed.success) {
           return { error: 'browser_evaluate needs a function argument.', ok: false };
@@ -4688,7 +4603,7 @@ export const createBrowserToolSession = ({
       }
 
       case 'browser_fill_form': {
-        const parsed = browserToolFillFormArgsSchema.safeParse(args);
+        const parsed = browserFillFormArgumentsSchema.safeParse(args);
 
         if (!parsed.success) {
           return { error: 'browser_fill_form needs a fields array.', ok: false };
@@ -4738,7 +4653,7 @@ export const createBrowserToolSession = ({
       }
 
       case 'browser_find': {
-        const parsed = browserToolFindArgsSchema.safeParse(args);
+        const parsed = browserFindArgumentsSchema.safeParse(args);
 
         if (!parsed.success) {
           return { error: 'browser_find arguments were invalid.', ok: false };
@@ -4746,19 +4661,6 @@ export const createBrowserToolSession = ({
 
         if ((parsed.data.text === undefined) === (parsed.data.regex === undefined)) {
           return { error: 'browser_find needs exactly one of "text" or "regex".', ok: false };
-        }
-
-        let targetSelector: string | undefined = undefined;
-        let targetFrameId: number | undefined = undefined;
-
-        if (parsed.data.target !== undefined) {
-          const resolved = resolveTargetArg(refs, parsed.data.target);
-
-          if ('error' in resolved) {
-            return { error: resolved.error, ok: false };
-          }
-
-          ({ frameId: targetFrameId, selector: targetSelector } = resolved);
         }
 
         const needle = (parsed.data.text ?? '').toLowerCase();
@@ -4783,11 +4685,11 @@ export const createBrowserToolSession = ({
         const captured = await captureScriptingSnapshot(
           {
             boxes: false,
-            depth: parsed.data.depth,
-            frameId: targetFrameId,
+            depth: undefined,
+            frameId: undefined,
             maxLines: MAX_BROWSER_TOOL_FIND_LINES,
             merge: true,
-            targetSelector,
+            targetSelector: undefined,
           },
           call
         );
@@ -4827,7 +4729,7 @@ export const createBrowserToolSession = ({
       }
 
       case 'browser_hover': {
-        const parsed = browserToolTargetArgsSchema.safeParse(args);
+        const parsed = browserHoverArgumentsSchema.safeParse(args);
 
         if (!parsed.success) {
           return { error: 'browser_hover needs a target.', ok: false };
@@ -4845,7 +4747,7 @@ export const createBrowserToolSession = ({
       }
 
       case 'browser_navigate': {
-        const parsed = browserToolNavigateArgsSchema.safeParse(args);
+        const parsed = browserNavigateArgumentsSchema.safeParse(args);
 
         if (!parsed.success) {
           return { error: 'browser_navigate needs a url.', ok: false };
@@ -4868,7 +4770,7 @@ export const createBrowserToolSession = ({
       }
 
       case 'browser_press_key': {
-        const parsed = browserToolPressKeyArgsSchema.safeParse(args);
+        const parsed = browserPressKeyArgumentsSchema.safeParse(args);
 
         if (!parsed.success) {
           return { error: 'browser_press_key needs a key.', ok: false };
@@ -4887,7 +4789,7 @@ export const createBrowserToolSession = ({
       }
 
       case 'browser_resize': {
-        const parsed = browserToolResizeArgsSchema.safeParse(args);
+        const parsed = browserResizeArgumentsSchema.safeParse(args);
 
         if (!parsed.success) {
           return { error: 'browser_resize needs numeric width and height.', ok: false };
@@ -4907,7 +4809,7 @@ export const createBrowserToolSession = ({
       }
 
       case 'browser_select_option': {
-        const parsed = browserToolSelectOptionArgsSchema.safeParse(args);
+        const parsed = browserSelectOptionArgumentsSchema.safeParse(args);
 
         if (!parsed.success) {
           return { error: 'browser_select_option needs a target and values.', ok: false };
@@ -4930,7 +4832,7 @@ export const createBrowserToolSession = ({
       }
 
       case 'browser_snapshot': {
-        const parsed = browserToolSnapshotArgsSchema.safeParse(args);
+        const parsed = browserSnapshotArgumentsSchema.safeParse(args);
 
         if (!parsed.success) {
           return { error: 'browser_snapshot arguments were invalid.', ok: false };
@@ -4976,7 +4878,7 @@ export const createBrowserToolSession = ({
       }
 
       case 'browser_take_screenshot': {
-        const parsed = browserToolScreenshotArgsSchema.safeParse(args);
+        const parsed = browserTakeScreenshotArgumentsSchema.safeParse(args);
 
         if (!parsed.success) {
           return { error: 'browser_take_screenshot arguments were invalid.', ok: false };
@@ -5005,6 +4907,9 @@ export const createBrowserToolSession = ({
         if (parsed.data.type !== undefined && parsed.data.type !== 'png') {
           limitations.push(`type=${parsed.data.type}`);
         }
+        if (parsed.data.scale === 'device') {
+          limitations.push('scale=device');
+        }
 
         const note =
           limitations.length === 0
@@ -5015,7 +4920,7 @@ export const createBrowserToolSession = ({
       }
 
       case 'browser_type': {
-        const parsed = browserToolTypeArgsSchema.safeParse(args);
+        const parsed = browserTypeArgumentsSchema.safeParse(args);
 
         if (!parsed.success) {
           return { error: 'browser_type needs a target and text.', ok: false };
@@ -5047,7 +4952,7 @@ export const createBrowserToolSession = ({
       }
 
       case 'browser_wait_for': {
-        const parsed = browserToolWaitForArgsSchema.safeParse(args);
+        const parsed = browserWaitForArgumentsSchema.safeParse(args);
 
         if (!parsed.success) {
           return { error: 'browser_wait_for arguments were invalid.', ok: false };

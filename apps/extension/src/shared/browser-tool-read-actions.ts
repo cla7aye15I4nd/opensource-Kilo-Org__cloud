@@ -17,7 +17,23 @@ import type {
   BrowserSnapshotCaptureOptions,
   BrowserToolPageSession,
 } from './browser-tool-snapshot';
-import { ambiguousSelectorError, originPatternMatches } from './browser-agent-checks';
+import {
+  ambiguousSelectorError,
+  browserConsoleMessagesArgumentsSchema,
+  browserFindArgumentsSchema,
+  browserNetworkRequestArgumentsSchema,
+  browserNetworkRequestsArgumentsSchema,
+  browserSnapshotArgumentsSchema,
+  browserTakeScreenshotArgumentsSchema,
+  browserWaitForArgumentsSchema,
+  isReadBrowserToolName,
+  originPatternMatches,
+} from './browser-agent-checks';
+import type {
+  ConsoleLevel,
+  NETWORK_REQUEST_PARTS,
+  ReadBrowserToolName,
+} from './browser-agent-checks';
 import { KILO_BROWSER_TOOL_PREFIX } from './browser-tool-contract';
 import type {
   BrowserConsoleMessage,
@@ -60,32 +76,12 @@ import {
 import { compileSearchPattern, UNSAFE_PATTERN_PROBLEM } from './browser-tool-search-pattern';
 import type { SearchPattern } from './browser-tool-search-pattern';
 
-/**
- * The seven upstream Playwright MCP read-only tools (`readOnlyHint: true`)
- * implemented by the debugger read path. Safe mode also exposes the read-only
- * `browser_webmcp_list`, which the page-actions family owns because of its
- * discovery hook and origin scoping. Names are upstream names (no `kilo_`
- * prefix); the executor maps a model-facing `kilo_browser_*` call onto one.
- */
-export const READ_BROWSER_TOOL_NAMES = [
-  'browser_console_messages',
-  'browser_find',
-  'browser_network_request',
-  'browser_network_requests',
-  'browser_snapshot',
-  'browser_take_screenshot',
-  'browser_wait_for',
-] as const;
-
-export type ReadBrowserToolName = (typeof READ_BROWSER_TOOL_NAMES)[number];
-
-const READ_BROWSER_TOOL_NAME_SET: ReadonlySet<string> = new Set(READ_BROWSER_TOOL_NAMES);
+export { READ_BROWSER_TOOL_NAMES } from './browser-agent-checks';
+export { isReadBrowserToolName };
+export type { ReadBrowserToolName };
 
 const toUpstreamToolName = (name: string): string =>
   name.startsWith(KILO_BROWSER_TOOL_PREFIX) ? name.slice(KILO_BROWSER_TOOL_PREFIX.length) : name;
-
-export const isReadBrowserToolName = (name: string): name is ReadBrowserToolName =>
-  READ_BROWSER_TOOL_NAME_SET.has(name);
 
 /** Clock, pause and timeout overrides so `browser_wait_for` is testable without real waits. */
 export interface BrowserReadToolOptions {
@@ -132,8 +128,6 @@ export const MAX_BROWSER_TOOL_FIND_MATCHES = 20;
 /** Characters of `browser_network_request` `response-body` output. */
 export const MAX_BROWSER_TOOL_RESPONSE_BODY_LENGTH = 20_000;
 
-const CONSOLE_LEVELS = ['debug', 'info', 'warning', 'error'] as const;
-type ConsoleLevel = (typeof CONSOLE_LEVELS)[number];
 // Each level includes the more severe ones, so a message is kept when its rank is at least the requested rank.
 const CONSOLE_LEVEL_RANK = {
   debug: 0,
@@ -153,53 +147,6 @@ const STATIC_RESOURCE_TYPES = new Set([
   'TextTrack',
 ]);
 
-const ALL_NETWORK_REQUEST_PARTS = [
-  'request-headers',
-  'request-body',
-  'response-headers',
-  'response-body',
-] as const;
-
-const browserSnapshotArgumentsSchema = z.object({
-  boxes: z.boolean().optional(),
-  depth: z.number().optional(),
-  filename: z.string().optional(),
-  target: z.string().optional(),
-});
-const browserFindArgumentsSchema = z.object({
-  regex: z.string().optional(),
-  text: z.string().optional(),
-});
-const browserTakeScreenshotArgumentsSchema = z.object({
-  element: z.string().optional(),
-  filename: z.string().optional(),
-  fullPage: z.boolean().optional(),
-  scale: z.enum(['css', 'device']).optional(),
-  target: z.string().optional(),
-  type: z.enum(['png', 'jpeg', 'webp']).optional(),
-});
-const browserWaitForArgumentsSchema = z.object({
-  text: z.string().optional(),
-  textGone: z.string().optional(),
-  time: z.number().optional(),
-});
-const browserConsoleMessagesArgumentsSchema = z.object({
-  all: z.boolean().optional(),
-  filename: z.string().optional(),
-  level: z.enum(CONSOLE_LEVELS).optional(),
-});
-const browserNetworkRequestsArgumentsSchema = z.object({
-  filename: z.string().optional(),
-  filter: z.string().optional(),
-  static: z.boolean().optional(),
-});
-const browserNetworkRequestArgumentsSchema = z.object({
-  filename: z.string().optional(),
-  index: z.number().int().optional(),
-  number: z.number().int().optional(),
-  part: z.enum(ALL_NETWORK_REQUEST_PARTS).optional(),
-  requestId: z.string().optional(),
-});
 const screenshotDataSchema = z.object({ data: z.string() });
 const boxModelSchema = z.object({
   model: z
@@ -424,7 +371,7 @@ const positionOf = (
 const requestPartText = async (
   session: BrowserToolPageSession,
   request: BrowserNetworkRequest,
-  part: (typeof ALL_NETWORK_REQUEST_PARTS)[number],
+  part: (typeof NETWORK_REQUEST_PARTS)[number],
   position: number
 ): Promise<string> => {
   if (part === 'request-headers') {

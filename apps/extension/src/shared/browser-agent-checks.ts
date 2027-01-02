@@ -1,30 +1,42 @@
 /* eslint-disable max-lines -- One policy module owns grant classes, origin matching, sensitive classification, tokens and masking helpers. */
 import { z } from 'zod';
-import { KILO_BROWSER_TOOL_PREFIX, SAFE_BROWSER_TOOL_NAMES } from './browser-tool-contract';
+import { dropPathsSchema } from './browser-tool-arguments';
+import type { BrowserGrantClass } from './browser-tool-capabilities';
+import { KILO_BROWSER_TOOL_PREFIX } from './browser-tool-contract';
 
-/**
- * What an agent caller may do with an origin. The CLI holds the matching
- * `browser` permission patterns (`read:<origin>`, `act:<origin>`,
- * `navigate:<origin>`) and sends the granted pairs on every call; the
- * extension never decides a grant on its own.
- */
-export type BrowserGrantClass = 'read' | 'act' | 'navigate';
-
-/** One entry of a `browser_drop`'s `paths`: a local file the page may read, so never an empty string. */
-export const dropPathsSchema = z.array(z.string().min(1));
-
-/** A `browser_drop`'s `target`: the ref or selector the files are dropped onto, never an empty string. */
-export const dropTargetSchema = z.string().min(1);
-
-/**
- * The arguments `browser_webmcp_call` takes: a tool name and its params. Strict,
- * because a key this tool has no room for — the vendored contract's `frame` — is
- * refused here rather than dropped by a handler that reads the keys it knows.
- */
-export const webMcpCallArgumentsSchema = z.strictObject({
-  name: z.string().min(1),
-  params: z.record(z.string(), z.unknown()).optional(),
-});
+export { dropPathsSchema };
+export {
+  browserClickArgumentsSchema,
+  browserConsoleMessagesArgumentsSchema,
+  browserDragArgumentsSchema,
+  browserDropArgumentsSchema,
+  browserEvaluateArgumentsSchema,
+  browserFillFormArgumentsSchema,
+  browserFindArgumentsSchema,
+  browserHandleDialogArgumentsSchema,
+  browserHoverArgumentsSchema,
+  browserNavigateArgumentsSchema,
+  browserNetworkRequestArgumentsSchema,
+  browserNetworkRequestsArgumentsSchema,
+  browserPressKeyArgumentsSchema,
+  browserResizeArgumentsSchema,
+  browserSelectOptionArgumentsSchema,
+  browserSnapshotArgumentsSchema,
+  browserTakeScreenshotArgumentsSchema,
+  browserTypeArgumentsSchema,
+  browserWaitForArgumentsSchema,
+  dropTargetSchema,
+  webMcpCallArgumentsSchema,
+} from './browser-tool-arguments';
+export type { ConsoleLevel, NETWORK_REQUEST_PARTS } from './browser-tool-arguments';
+export { isReadBrowserToolName, READ_BROWSER_TOOL_NAMES } from './browser-tool-capabilities';
+export type { BrowserGrantClass, ReadBrowserToolName } from './browser-tool-capabilities';
+export {
+  canStartDownload,
+  runsPageCode,
+  toolGrantClass,
+  UNSERVED_BROWSER_TOOL_NAMES,
+} from './browser-tool-capabilities';
 
 /**
  * The tool error for arguments `browser_webmcp_call` does not take. A caller
@@ -68,6 +80,12 @@ export const isUploadCall = (toolName: string, args: Record<string, unknown> = {
   return upstreamName === 'browser_drop' && paths.success && paths.data.length > 0;
 };
 
+/**
+ * What an agent caller may do with an origin. The CLI holds the matching
+ * `browser` permission patterns (`read:<origin>`, `act:<origin>`,
+ * `navigate:<origin>`) and sends the granted pairs on every call; the
+ * extension never decides a grant on its own.
+ */
 export interface BrowserGrant {
   readonly class: BrowserGrantClass;
   readonly origin: string;
@@ -79,71 +97,6 @@ const grantClassSchema = z.enum(['read', 'act', 'navigate']);
 export const authorizedGrantsSchema = z.array(
   z.object({ class: grantClassSchema, origin: z.string().min(1) })
 );
-
-const NAVIGATE_TOOL_NAMES: readonly string[] = ['browser_navigate', 'browser_navigate_back'];
-
-/**
- * Read-grant classification derives from the generated contract's read-only
- * tools. Everything else — including the two tools that run model-authored
- * code, `browser_evaluate` and `browser_run_code_unsafe` (D11) — defaults to
- * the `act` grant.
- */
-const CLASS_BY_TOOL: ReadonlyMap<string, BrowserGrantClass> = new Map([
-  ...SAFE_BROWSER_TOOL_NAMES.map((name): [string, BrowserGrantClass] => [name, 'read']),
-  ...NAVIGATE_TOOL_NAMES.map((name): [string, BrowserGrantClass] => [name, 'navigate']),
-]);
-
-/** The grant one browser tool needs; an unknown tool is treated as `act`, the strictest class. */
-export const toolGrantClass = (toolName: string): BrowserGrantClass =>
-  CLASS_BY_TOOL.get(toolName) ?? 'act';
-
-/**
- * Every tool whose page action can start a download: a click, a dropped or
- * dragged item, a key press (Enter on a focused link), a form filled or
- * submitted, the two tools that run model-authored code, an answer to a JS
- * dialog — the click that opened it returns at once, and its handler resumes in
- * the answer — and a load the page did not ask a human for: a navigate to an
- * attachment URL, a back/forward to one, or a tab opened at a URL that answers
- * with a file.
- */
-const DOWNLOAD_CAPABLE_TOOLS: ReadonlySet<string> = new Set([
-  'browser_click',
-  'browser_drag',
-  'browser_drop',
-  'browser_evaluate',
-  // The file input's `input`/`change` handler runs on the upload and can answer with an attachment.
-  'browser_file_upload',
-  // Fills each field through the page's own `input`/`change` handler, and clicks a checkbox or radio into place.
-  'browser_fill_form',
-  // The dialog's owner resumes in this call: the click that opened it has already answered.
-  'browser_handle_dialog',
-  // Hovering fires the page's pointer/mouse handlers, which can start a download.
-  'browser_hover',
-  'browser_navigate',
-  'browser_navigate_back',
-  'browser_navigate_forward',
-  'browser_press_key',
-  'browser_reload',
-  // Resizing fires the page's `resize` handler, which can start a download.
-  'browser_resize',
-  'browser_run_code_unsafe',
-  // Dispatches `change` on the element, and an export-style handler can answer with an attachment.
-  'browser_select_option',
-  'browser_tabs',
-  // `submit` presses Enter on the filled field, and typing alone fires the page's `input` handler.
-  'browser_type',
-  // Runs page-registered code, which can start a download like any other page action.
-  'browser_webmcp_call',
-]);
-
-/** `browser_tabs` opens a page only for `new`; list, select and close touch no document. */
-export const canStartDownload = (toolName: string, args: Record<string, unknown> = {}): boolean => {
-  if (toolName === 'browser_tabs') {
-    return args['action'] === 'new';
-  }
-
-  return DOWNLOAD_CAPABLE_TOOLS.has(toolName);
-};
 
 /**
  * The one guard a call runs, chosen once from the browser and the live optional
@@ -402,26 +355,6 @@ export const AGENT_TAB_OUTSIDE_GROUP_ERROR =
 export const RUN_CODE_UNSUPPORTED_ERROR =
   'browser_run_code_unsafe is not available: the Kilo extension cannot run Playwright code in Chrome or Firefox. Run a JavaScript function in the page with browser_evaluate instead.';
 
-/**
- * The pinned tools no backend can run here. The vendored contract keeps them —
- * its SHA-256 is of the upstream `tools/list` and the handshake compares that —
- * but a listing must not offer a tool whose every call is refused above.
- */
-export const UNSERVED_BROWSER_TOOL_NAMES: ReadonlySet<string> = new Set([
-  'browser_run_code_unsafe',
-]);
-
-/**
- * The tools that run code in the page: model-authored code (`browser_evaluate`
- * and `browser_run_code_unsafe`) and page-registered code (`browser_webmcp_call`
- * runs a tool the page registered). They all fall through to the D11 `act`
- * grant class; this predicate decides which calls probe the page for a
- * sensitive field, not which grant class they need.
- */
-export const runsPageCode = (toolName: string): boolean =>
-  toolName === 'browser_evaluate' ||
-  toolName === 'browser_run_code_unsafe' ||
-  toolName === 'browser_webmcp_call';
 /** A CSS selector that names more than one element: a call that cannot run must not ask for permission. */
 export const ambiguousSelectorError = (matches: number): string =>
   `The selector matches ${String(matches)} elements. Use a snapshot ref or a selector that matches one element.`;
