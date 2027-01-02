@@ -42,6 +42,7 @@ import {
 import type { Harness } from './harness.js';
 import { isPermanentRulesetFailure, SessionRulesetError } from '../kilo-api.js';
 import {
+  abortableSleep,
   git,
   runProcess,
   withTimeoutAndAbort,
@@ -396,22 +397,6 @@ export type PreparationManager = {
   ): Promise<PrepareSandboxResult>;
 };
 
-function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise(resolve => {
-    if (signal.aborted) {
-      resolve();
-      return;
-    }
-    const done = (): void => {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', done);
-      resolve();
-    };
-    const timer = setTimeout(done, ms);
-    signal.addEventListener('abort', done, { once: true });
-  });
-}
-
 async function defaultHasGit(directory: string): Promise<boolean> {
   const gitDirectory = path.resolve(directory, '.git');
   const pin =
@@ -621,7 +606,7 @@ export function createPreparationManager(deps: PrepareDeps): PreparationManager 
 
   const runSetup = deps.runSetup ?? setupRunner(deps.spawnSetup);
   const configureGitAuthor = deps.configureGitAuthor ?? configureWorkspaceGitAuthor;
-  const sleep = deps.sleep ?? defaultSleep;
+  const sleep = deps.sleep ?? abortableSleep;
   const homeRoots = deps.homeRoots ?? defaultHomeRoots();
   const prepared = new Map<string, PreparedRoute>();
   const preparing = new Map<string, PreparingRoute>();
