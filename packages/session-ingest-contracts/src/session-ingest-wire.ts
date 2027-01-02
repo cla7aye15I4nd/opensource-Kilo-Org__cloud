@@ -9,16 +9,18 @@ import { gitBranchValueSchema } from './git-branch';
 export const CONNECTION_TICKET_MAX_LENGTH = 256;
 
 /**
- * Capabilities advertised by a connected CLI instance. Every field is optional:
- * legacy CLIs and builds that predate a capability omit it, which reads as
- * incapable.
+ * Capabilities advertised by a connected CLI instance. Every field is optional,
+ * and absent-field semantics are field-specific: legacy CLIs and builds that
+ * predate `attachments` or `sessionClone` are treated optimistically as capable
+ * (only an explicit `false` refuses), while `sessionCloneAtMessage` fails
+ * closed and requires an explicit `true`.
  */
 export const connectionCapabilitiesSchema = z.object({
+  // Absent stays optimistic; only an explicit false refuses attachments.
   attachments: z.boolean().optional(),
-  // Old form is absent sessionClone; treat missing as incapable until every
-  // shipped CLI advertises it.
+  // Absent stays optimistic; only an explicit false refuses session cloning.
   sessionClone: z.boolean().optional(),
-  // Absent means the CLI cannot clone up to a message (fork from here).
+  // Absent fails closed: cloning up to a message requires an explicit true.
   sessionCloneAtMessage: z.boolean().optional(),
 });
 
