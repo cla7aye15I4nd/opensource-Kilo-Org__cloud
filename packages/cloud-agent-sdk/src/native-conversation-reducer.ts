@@ -296,6 +296,31 @@ function valueLength(value: unknown): number {
 type StoredMessage = NativeSnapshotMessage['message'];
 type StoredContentPart = NonNullable<StoredMessage['content']>[number];
 
+/** Characters held by each content part, measured once when the part is first observed. */
+const partLengths = new WeakMap<StoredContentPart, number>();
+
+/** Characters held by a part; a part not yet observed is measured once and remembered. */
+function partLength(part: StoredContentPart | undefined): number {
+  if (part === undefined) return 0;
+  const known = partLengths.get(part);
+  if (known !== undefined) return known;
+  const length = valueLength(part);
+  partLengths.set(part, length);
+  return length;
+}
+
+/** Characters a text-bearing part holds after its text is replaced, without re-reading it. */
+function textPartLength(previous: StoredContentPart, previousLength: number, text: string): number {
+  const hadText = Object.prototype.propertyIsEnumerable.call(previous, 'text');
+  const oldText = previous.text;
+  return (
+    previousLength +
+    (hadText ? 0 : 'text'.length) -
+    (hadText && typeof oldText === 'string' ? oldText.length : 0) +
+    text.length
+  );
+}
+
 /**
  * Characters live frames added to each message. A frame adjusts the count by what it replaced,
  * so stored parts it does not touch are never read. A snapshot message starts without a count.
@@ -1050,6 +1075,7 @@ export function projectNativeEvent(
     let contentReplacement: NativeSnapshotMessage['message']['content'];
     // The one part a content-only frame replaces or adds.
     let touched = -1;
+    let touchedLength: number | undefined;
     let next: Record<string, unknown> = { ...message };
     if (event.type === 'session.step.started') {
       const { data } = event;
@@ -1178,10 +1204,9 @@ export function projectNativeEvent(
         if (event.type === 'session.text.delta' || event.type === 'session.reasoning.delta') {
           // The stored part was validated when it entered the projection; a delta only appends
           // to its text, so re-validating the accumulated part would cost what it grew to.
-          content[index] = {
-            ...previous,
-            text: appendPartText(message, previous.text ?? '', event.data.delta),
-          };
+          const text = appendPartText(message, previous.text ?? '', event.data.delta);
+          content[index] = { ...previous, text };
+          touchedLength = textPartLength(previous, partLength(previous), text);
         } else if (
           event.type === 'session.text.started' ||
           event.type === 'session.reasoning.started'
@@ -1262,12 +1287,16 @@ export function projectNativeEvent(
         const part = { ...previous };
         content[index] = part;
         const state = previous.state;
-        if (event.type === 'session.tool.input.delta' && state.status === 'streaming')
-          part.state = {
-            ...state,
-            input: appendPartText(message, z.string().parse(state.input), event.data.delta),
-          };
-        else if (event.type === 'session.tool.input.ended' && state.status === 'streaming')
+        if (event.type === 'session.tool.input.delta' && state.status === 'streaming') {
+          const input = appendPartText(message, z.string().parse(state.input), event.data.delta);
+          part.state = { ...state, input };
+          const hadInput = Object.prototype.propertyIsEnumerable.call(state, 'input');
+          touchedLength =
+            partLength(previous) +
+            (hadInput ? 0 : 'input'.length) -
+            (hadInput && typeof state.input === 'string' ? state.input.length : 0) +
+            input.length;
+        } else if (event.type === 'session.tool.input.ended' && state.status === 'streaming')
           part.state = {
             ...state,
             input: replacePartText(message, z.string().parse(state.input), event.data.text),
@@ -1382,8 +1411,13 @@ export function projectNativeEvent(
           { ...message, content: contentReplacement }
         : validateMessageWithoutContent(next, contentToKeep);
     if (contentReplacement !== undefined) {
-      const growth =
-        valueLength(contentReplacement[touched]) - valueLength(message.content?.[touched]);
+      const previousPart = message.content?.[touched];
+      const previousLength = partLength(previousPart);
+      const replacement = contentReplacement[touched];
+      const replacementLength =
+        touchedLength ?? (replacement === undefined ? 0 : partLength(replacement));
+      if (replacement !== undefined) partLengths.set(replacement, replacementLength);
+      const growth = replacementLength - previousLength;
       liveLengths.set(validated, Math.max(0, (liveLengths.get(message) ?? 0) + growth));
     } else if (event.type === 'session.message.content.updated') {
       liveLengths.set(validated, valueLength(validated));

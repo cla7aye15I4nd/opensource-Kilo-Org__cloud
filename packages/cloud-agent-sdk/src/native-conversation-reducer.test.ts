@@ -1661,6 +1661,194 @@ test('native event schemas reject invalid ordinals and retain unknown message fi
   expect(projected[1]?.message['tokens']).toEqual(extendedTokens);
 });
 
+test('repeated streamed deltas do not re-enumerate untouched nested part records', () => {
+  let messages = startAnswer([], 1);
+  messages = applyNativeEvent(
+    messages,
+    frame(
+      'session.message.content.updated',
+      {
+        messageID: 'msg_answer',
+        content: [
+          { type: 'text', text: 'seed' },
+          { type: 'reasoning', text: 'seed', time: { created: 1 } },
+          {
+            type: 'tool',
+            id: 'call_1',
+            name: 'shell',
+            time: { created: 1 },
+            state: { status: 'streaming', input: 'seed' },
+          },
+        ],
+      },
+      2
+    )
+  );
+  const initial = messages[0]?.message.content;
+  if (!initial || initial.length !== 3) throw new Error('Missing projected parts');
+  const [textPart, reasoningPart, toolPart] = initial;
+  if (!textPart || !reasoningPart || !toolPart) throw new Error('Missing projected part');
+  const reads = { text: 0, reasoning: 0, tool: 0 };
+  for (const [key, part] of [
+    ['text', textPart],
+    ['reasoning', reasoningPart],
+    ['tool', toolPart],
+  ] as const) {
+    const record: Record<string, unknown> = {};
+    for (let index = 0; index < 32; index += 1)
+      Object.defineProperty(record, `field_${index}`, {
+        enumerable: true,
+        get() {
+          reads[key] += 1;
+          return 'value';
+        },
+      });
+    (part as Record<string, unknown>)['extra'] = record;
+  }
+
+  let seq = 3;
+  const original = messages[0];
+  let observedText = 0;
+  for (let step = 0; step < 12; step += 1) {
+    messages = applyNativeEvent(
+      messages,
+      frame(
+        'session.text.delta',
+        { assistantMessageID: 'msg_answer', ordinal: 0, delta: 't' },
+        seq++
+      )
+    );
+    if (step === 0) {
+      observedText = reads.text;
+      expect(observedText).toBeLessThanOrEqual(32);
+    } else expect(reads.text).toBe(observedText);
+  }
+  expect(reads.reasoning).toBe(0);
+  expect(reads.tool).toBe(0);
+  expect(messages[0]?.message.content?.[1]).toBe(reasoningPart);
+  expect(messages[0]?.message.content?.[2]).toBe(toolPart);
+  expect(messages[0]).not.toBe(original);
+
+  let observedReasoning = 0;
+  for (let step = 0; step < 12; step += 1) {
+    messages = applyNativeEvent(
+      messages,
+      frame(
+        'session.reasoning.delta',
+        { assistantMessageID: 'msg_answer', ordinal: 0, delta: 'r' },
+        seq++
+      )
+    );
+    if (step === 0) {
+      observedReasoning = reads.reasoning;
+      expect(observedReasoning).toBeLessThanOrEqual(32);
+    } else expect(reads.reasoning).toBe(observedReasoning);
+  }
+  expect(reads.text).toBe(observedText);
+  expect(reads.tool).toBe(0);
+
+  let observedTool = 0;
+  for (let step = 0; step < 12; step += 1) {
+    messages = applyNativeEvent(
+      messages,
+      frame(
+        'session.tool.input.delta',
+        { assistantMessageID: 'msg_answer', id: 'call_1', delta: 'i' },
+        seq++
+      )
+    );
+    if (step === 0) {
+      observedTool = reads.tool;
+      expect(observedTool).toBeLessThanOrEqual(32);
+    } else expect(reads.tool).toBe(observedTool);
+  }
+  expect(reads.text).toBe(observedText);
+  expect(reads.reasoning).toBe(observedReasoning);
+  const finalParts = messages[0]?.message.content;
+  expect(finalParts?.[0]?.text).toBe(`seed${'t'.repeat(12)}`);
+  expect(finalParts?.[1]?.text).toBe(`seed${'r'.repeat(12)}`);
+  expect(finalParts?.[2]?.state?.input).toBe(`seed${'i'.repeat(12)}`);
+});
+
+test('incremental delta lengths match recursive valueLength accounting at the transcript boundary', () => {
+  const limit = 64 * 1024 * 1024;
+  const fillerOverhead = (seq: number) => {
+    const probe = applyNativeEvent([], frame('session.synthetic', { text: 'x' }, seq));
+    const entry = probe[0];
+    if (!entry) throw new Error('Missing probe entry');
+    return storedLength(entry.message) - 1;
+  };
+
+  let messages = applyNativeEvent(
+    startAnswer([], 1),
+    frame(
+      'session.message.content.updated',
+      { messageID: 'msg_answer', content: [{ type: 'text' }] },
+      2
+    )
+  );
+  const answer = messages[0];
+  if (!answer) throw new Error('Missing answer entry');
+  const fillerSeq = 10;
+  const textFiller = limit - 4 - storedLength(answer.message) - fillerOverhead(fillerSeq);
+  expect(textFiller).toBeGreaterThan(0);
+  messages = applyNativeEvent(
+    messages,
+    frame('session.synthetic', { text: 'x'.repeat(textFiller) }, fillerSeq)
+  );
+  expect(messages).toHaveLength(2);
+  const grown = projectNativeEvent(
+    messages,
+    frame('session.text.delta', { assistantMessageID: 'msg_answer', ordinal: 0, delta: 'x' }, 6)
+  );
+  expect(grown.messages).toHaveLength(1);
+  expect(grown.messages[0]?.message.type).toBe('synthetic');
+  expect(grown.changed).toBeUndefined();
+
+  let frontier = startAnswer([], 1);
+  const frontierAnswer = frontier[0];
+  if (!frontierAnswer) throw new Error('Missing frontier answer entry');
+  const frontierSeq = 20;
+  const newPart = storedLength({
+    type: 'reasoning',
+    text: 'x',
+    time: { created: 7 },
+    native: { trace: 'v' },
+  });
+  const frontierFiller =
+    limit - storedLength(frontierAnswer.message) - newPart - fillerOverhead(frontierSeq);
+  expect(frontierFiller).toBeGreaterThan(0);
+  frontier = applyNativeEvent(
+    frontier,
+    frame('session.synthetic', { text: 'x'.repeat(frontierFiller) }, frontierSeq)
+  );
+  const first = projectNativeEvent(
+    frontier,
+    frame(
+      'session.reasoning.delta',
+      {
+        assistantMessageID: 'msg_answer',
+        ordinal: 0,
+        delta: 'x',
+        native: { trace: 'v' },
+      },
+      7
+    )
+  );
+  expect(first.messages).toHaveLength(2);
+  const second = projectNativeEvent(
+    first.messages,
+    frame(
+      'session.reasoning.delta',
+      { assistantMessageID: 'msg_answer', ordinal: 0, delta: 'y' },
+      8
+    )
+  );
+  expect(second.messages).toHaveLength(1);
+  expect(second.messages[0]?.message.type).toBe('synthetic');
+  expect(second.changed).toBeUndefined();
+});
+
 test('native event schemas retain nested unknown fields', () => {
   const error = {
     type: 'provider',
