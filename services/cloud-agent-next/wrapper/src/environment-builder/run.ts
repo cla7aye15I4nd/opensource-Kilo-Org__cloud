@@ -1,5 +1,6 @@
 import { mkdir } from 'node:fs/promises';
 import {
+  HARDENED_GIT_ENV,
   MULTI_MEMBER_GIT_CREDENTIAL_ENV,
   SYSTEM_GIT_CONFIG_ENV,
   isReservedProfileEnvVar,
@@ -98,7 +99,7 @@ export function builderSetupEnvironment(input: {
     ...fixedHomeEnvironment(input.directory, input.home),
     ...SYSTEM_GIT_CONFIG_ENV,
     ...(input.isV2 ? MULTI_MEMBER_GIT_CREDENTIAL_ENV : {}),
-    GIT_TERMINAL_PROMPT: '0',
+    GIT_TERMINAL_PROMPT: HARDENED_GIT_ENV.GIT_TERMINAL_PROMPT,
     KILO_ENVIRONMENT_BUILD: '1',
   };
 }

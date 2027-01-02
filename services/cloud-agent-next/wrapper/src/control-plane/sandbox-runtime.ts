@@ -9,6 +9,7 @@ import type {
   SandboxProcessInventoryEntry,
   SandboxPrepareSpec,
 } from '../../../src/shared/control-plane-protocol.js';
+import { HARDENED_GIT_ENV } from '../../../src/shared/runtime-environment.js';
 import { SandboxPrepareError, type PreparationManager } from './prepare.js';
 import type { SetupCgroupAdmission } from '../control/setup-cgroup.js';
 import { SandboxExec, type SandboxProcessExit } from './sandbox-exec.js';
@@ -888,9 +889,8 @@ async function workspaceChanges(
   const env = {
     PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
     HOME: workload.home,
-    GIT_CONFIG_NOSYSTEM: '1',
+    ...HARDENED_GIT_ENV,
     GIT_CONFIG_GLOBAL: '/dev/null',
-    GIT_TERMINAL_PROMPT: '0',
     GIT_NO_LAZY_FETCH: '1',
     GIT_NO_REPLACE_OBJECTS: '1',
     GIT_ATTR_NOSYSTEM: '1',

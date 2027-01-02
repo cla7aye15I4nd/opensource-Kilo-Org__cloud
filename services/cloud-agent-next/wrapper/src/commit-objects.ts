@@ -1,3 +1,4 @@
+import { HARDENED_GIT_ENV } from '../../src/shared/runtime-environment.js';
 import {
   WORKLOAD_HARDENED_GIT_CONFIG_ARGS,
   createWorkloadSpawn,
@@ -46,9 +47,8 @@ export function immutableGit(
       env: {
         PATH: process.env.PATH,
         ...(workload === undefined ? {} : { HOME: workload.home }),
-        GIT_CONFIG_NOSYSTEM: '1',
+        ...HARDENED_GIT_ENV,
         GIT_CONFIG_GLOBAL: '/dev/null',
-        GIT_TERMINAL_PROMPT: '0',
         GIT_NO_LAZY_FETCH: '1',
         GIT_NO_REPLACE_OBJECTS: '1',
         GIT_SSH: undefined,

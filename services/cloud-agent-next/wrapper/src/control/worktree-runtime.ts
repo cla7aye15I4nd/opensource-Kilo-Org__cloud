@@ -29,6 +29,7 @@ import {
 import {
   CLOUD_WEB_SEARCH_DISABLED_ENV,
   CLOUD_WEB_SEARCH_PROVIDER_ENV,
+  HARDENED_GIT_ENV,
   type KiloRuntimeInput,
   buildSystemGitConfigEnv,
   isReservedProfileEnvVar,
@@ -227,7 +228,7 @@ export function buildWorktreeKiloEnvironment(
       // workspace terminal. The credential itself lives in the per-session record,
       // never in `origin`. Pinned last so profile values cannot displace it.
       ...buildSystemGitConfigEnv(runtimeConfig?.gitSigning),
-      GIT_TERMINAL_PROMPT: '0',
+      GIT_TERMINAL_PROMPT: HARDENED_GIT_ENV.GIT_TERMINAL_PROMPT,
     },
   };
 }

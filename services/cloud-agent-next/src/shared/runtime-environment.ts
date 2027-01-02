@@ -17,6 +17,12 @@ export type KiloRuntimeInput = { env: Record<string, string>; config: KiloRuntim
 export const PNPM_STORE_DIR = '/var/cache/kilo/pnpm-store';
 export const PNPM_STORE_ENV_VAR = 'pnpm_config_store_dir';
 
+/** Hardened Git settings shared by every wrapper Git environment builder. */
+export const HARDENED_GIT_ENV = {
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_TERMINAL_PROMPT: '0',
+} as const;
+
 /**
  * CA-bundle variables that replace the default trust store, so each must point
  * to the full system bundle.

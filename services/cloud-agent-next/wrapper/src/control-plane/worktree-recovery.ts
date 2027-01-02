@@ -4,6 +4,10 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { WorktreeRecovery } from '../../../src/shared/worktree-changes-wire.js';
+import {
+  HARDENED_GIT_ENV,
+  isStrippedRepositorySelectionGitEnvVar,
+} from '../../../src/shared/runtime-environment.js';
 import { MAX_RECORDED_SKIPPED_DIFFS, type RestoreDiffSkip } from '../restore-outcome.js';
 
 const exec = promisify(execFile);
@@ -11,28 +15,15 @@ const exec = promisify(execFile);
 const ANCESTOR_CACHE_LIMIT = 4096;
 const ANCESTOR_CACHE_TTL_MS = 1_000;
 const PREFLIGHT_CONCURRENCY = 4;
-const ISOLATED_GIT_ENV_KEYS = new Set([
-  'GIT_DIR',
-  'GIT_WORK_TREE',
-  'GIT_INDEX_FILE',
-  'GIT_COMMON_DIR',
-  'GIT_OBJECT_DIRECTORY',
-  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
-  'GIT_EXEC_PATH',
-  'GIT_PREFIX',
-  'GIT_NAMESPACE',
-  'GIT_TEMPLATE_DIR',
-  'GIT_CEILING_DIRECTORIES',
-  'GIT_DISCOVERY_ACROSS_FILESYSTEM',
-  'GIT_SHALLOW_FILE',
-]);
 
 function isolatedGitEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const isolated: NodeJS.ProcessEnv = { ...env };
   for (const name of Object.keys(isolated)) {
-    if (ISOLATED_GIT_ENV_KEYS.has(name) || name.startsWith('GIT_CONFIG_')) delete isolated[name];
+    if (isStrippedRepositorySelectionGitEnvVar(name) || name.startsWith('GIT_CONFIG_')) {
+      delete isolated[name];
+    }
   }
-  isolated.GIT_CONFIG_NOSYSTEM = '1';
+  isolated.GIT_CONFIG_NOSYSTEM = HARDENED_GIT_ENV.GIT_CONFIG_NOSYSTEM;
   isolated.GIT_CONFIG_GLOBAL = '/dev/null';
   return isolated;
 }

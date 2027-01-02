@@ -1,3 +1,4 @@
+import { HARDENED_GIT_ENV } from '../../../src/shared/runtime-environment.js';
 import { WORKLOAD_HARDENED_GIT_CONFIG_ARGS } from './workload-identity.js';
 
 /** LFS filter overrides that keep LFS from running on checkout or clean. */
@@ -10,10 +11,9 @@ export const GIT_LFS_DISABLE_ENTRIES = [
 
 /** Git environment shared by builder, restore, and preparation paths. */
 export const ISOLATED_GIT_ENV = {
-  GIT_CONFIG_NOSYSTEM: '1',
+  ...HARDENED_GIT_ENV,
   GIT_CONFIG_GLOBAL: '/dev/null',
   GIT_ATTR_NOSYSTEM: '1',
-  GIT_TERMINAL_PROMPT: '0',
   GIT_NO_REPLACE_OBJECTS: '1',
   GIT_LFS_SKIP_SMUDGE: '1',
 } as const;
@@ -39,7 +39,7 @@ export const ISOLATED_GIT_CONFIG_ARGS = [
 export function withGitLfsDisabledEnv(env: Record<string, string>): Record<string, string> {
   const result: Record<string, string> = {
     ...env,
-    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_NOSYSTEM: HARDENED_GIT_ENV.GIT_CONFIG_NOSYSTEM,
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_LFS_SKIP_SMUDGE: '1',
   };

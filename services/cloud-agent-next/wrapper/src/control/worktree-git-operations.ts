@@ -14,7 +14,10 @@ import {
   type WorkloadIdentity,
 } from '../control-plane/workload-identity.js';
 import { isMissingRemoteRef } from '../git-errors.js';
-import { isStrippedRepositorySelectionGitEnvVar } from '../../../src/shared/runtime-environment.js';
+import {
+  HARDENED_GIT_ENV,
+  isStrippedRepositorySelectionGitEnvVar,
+} from '../../../src/shared/runtime-environment.js';
 import { MAX_GIT_BRANCH_LENGTH, isValidGitBranchName } from '../../../src/shared/git-branch.js';
 import {
   closePinnedDescriptor,
@@ -332,9 +335,8 @@ export function createWorktreeGitExecutor(options: WorktreeGitOptions) {
       ? {
           ...stripRepositorySelectionGitEnv(baseEnv),
           ...(baseEnv.HOME === undefined && workload !== undefined ? { HOME: workload.home } : {}),
-          GIT_CONFIG_NOSYSTEM: '1',
+          ...HARDENED_GIT_ENV,
           GIT_CONFIG_GLOBAL: '/dev/null',
-          GIT_TERMINAL_PROMPT: '0',
           GIT_SSH: undefined,
           GIT_SSH_COMMAND: undefined,
         }
@@ -342,14 +344,12 @@ export function createWorktreeGitExecutor(options: WorktreeGitOptions) {
         ? {
             PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
             HOME: workload.home,
-            GIT_CONFIG_NOSYSTEM: '1',
+            ...HARDENED_GIT_ENV,
             GIT_CONFIG_GLOBAL: '/dev/null',
-            GIT_TERMINAL_PROMPT: '0',
           }
         : {
-            GIT_CONFIG_NOSYSTEM: '1',
+            ...HARDENED_GIT_ENV,
             GIT_CONFIG_GLOBAL: '/dev/null',
-            GIT_TERMINAL_PROMPT: '0',
             GIT_SSH: undefined,
             GIT_SSH_COMMAND: undefined,
           };

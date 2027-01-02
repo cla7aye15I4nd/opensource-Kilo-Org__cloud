@@ -8,7 +8,7 @@ import {
   RuntimeSkillsSchema,
   type RuntimeSkillInput,
 } from '../../src/shared/runtime-profile.js';
-import { NETWORK_ENV_VARS } from '../../src/shared/runtime-environment.js';
+import { HARDENED_GIT_ENV, NETWORK_ENV_VARS } from '../../src/shared/runtime-environment.js';
 import {
   closePinnedDescriptor,
   copyTrustedDirectoryAt,
@@ -663,7 +663,7 @@ async function installSkillsShSkill(
             pnpm_config_dlx_cache_max_age: String(Math.floor(cacheTtlMs / 60_000)),
             CI: '1',
             DISABLE_TELEMETRY: '1',
-            GIT_TERMINAL_PROMPT: '0',
+            GIT_TERMINAL_PROMPT: HARDENED_GIT_ENV.GIT_TERMINAL_PROMPT,
           },
           timeoutMs: 60_000,
           maxOutputBytes: 8_192,

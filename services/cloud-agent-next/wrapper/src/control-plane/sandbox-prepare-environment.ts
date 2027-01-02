@@ -1,5 +1,8 @@
 import type { ControlPlaneRouteSpec } from '../../../src/shared/control-plane-protocol.js';
-import { SYSTEM_GIT_CONFIG_ENV } from '../../../src/shared/runtime-environment.js';
+import {
+  HARDENED_GIT_ENV,
+  SYSTEM_GIT_CONFIG_ENV,
+} from '../../../src/shared/runtime-environment.js';
 import { withGitLfsDisabledEnv } from './repository-preparation.js';
 import { networkEnvironment, workloadEnvironment } from './sandbox-exec.js';
 import { fixedHomeEnvironment } from './workspace-home.js';
@@ -21,13 +24,12 @@ export function sandboxPreparationEnvironments(
       PATH: inherited.PATH ?? '/usr/local/bin:/usr/bin:/bin',
       HOME: privateHome,
       ...SYSTEM_GIT_CONFIG_ENV,
-      GIT_TERMINAL_PROMPT: '0',
+      GIT_TERMINAL_PROMPT: HARDENED_GIT_ENV.GIT_TERMINAL_PROMPT,
     }),
     setupEnv: {
       ...workload,
       ...fixedHomeEnvironment(spec.directory, workloadHome),
-      GIT_CONFIG_NOSYSTEM: '1',
-      GIT_TERMINAL_PROMPT: '0',
+      ...HARDENED_GIT_ENV,
     },
   };
 }

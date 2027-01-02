@@ -15,7 +15,7 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
-import { SYSTEM_GIT_CONFIG_ENV } from '../../src/shared/runtime-environment';
+import { HARDENED_GIT_ENV, SYSTEM_GIT_CONFIG_ENV } from '../../src/shared/runtime-environment';
 import { redactSecrets } from './redact-output';
 import {
   parseReviewOperations,
@@ -30,11 +30,10 @@ const environment = {
   PATH: trustedBins.join(':'),
   LC_ALL: 'C',
   HOME: '/nonexistent',
-  GIT_CONFIG_NOSYSTEM: '1',
+  ...HARDENED_GIT_ENV,
   GIT_CONFIG_GLOBAL: '/dev/null',
   GIT_OPTIONAL_LOCKS: '0',
   GIT_ALLOW_PROTOCOL: '',
-  GIT_TERMINAL_PROMPT: '0',
 };
 type Result = { stdout: string; stderr: string; code: number };
 type Context = {
