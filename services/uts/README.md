@@ -1106,12 +1106,26 @@ blocked account fails at once, with no feed lookup.
 **The profile API key and released clients (decision D54).** The released CLI, extension and mobile
 app send one profile API key to the gateway for inference, and to the kilo-api (reads and writes)
 and Session Ingest. A UTS PAT is an immutable credential with one or more PAT-eligible scopes and
-one immutable context (`personal` or an organization, carrying verified WorkOS SSO provenance when
-minted for an SSO-required organization), resolved by every workload through the single
-STS-authenticated `POST /internal/pats/lookup` route. Released clients
-keep their legacy profile key for kilo-api and Session Ingest calls until the phase 5 client
-releases; no compatibility credential exists. The criterion 4 measure counts legacy profile-key
-issuance as a released-app path, labelled separately from UTS-issued credentials.
+one immutable context (`personal` or an organization), resolved by every workload through the
+single STS-authenticated `POST /internal/pats/lookup` route. `createPat`
+(`src/account/credential-writes.ts`) stamps WorkOS SSO provenance (`sso_organization_id` and
+`sso_connection_id`) on an organization-bound PAT only when it verifies a live SSO authority for
+that organization, and on a personal PAT when the minting session carries a live WorkOS SSO proof
+(`selectedSsoOrganization` and `selectedSsoConnection`); a PAT minted without such a proof has
+null provenance. `lookupPat` (`src/db/lookups.ts`) calls `uts.lookup_pat_v4(bytea)`
+(`drizzle/0171_lookup_pat_v4.sql`), which returns the v3 fields plus the account's
+`primary_email` so personal PAT lookups need no second `accounts` query. `lookupPatHash`
+(`src/pat/lookup.ts`) fails closed with `503
+temporarily_unavailable` when `sso_organization_id` is set without `sso_connection_id`, or when
+`ssoAuthority` is unavailable for a stamped connection; for both organization-bound and personal
+PATs it verifies that the original SSO connection is still live (`not_found` when disabled,
+deleted, rotated or mismatched), and for personal PATs it applies `UTS_PERSONAL_DOMAIN_SSO_MODE`:
+`observe` reports domain-SSO mismatches asynchronously (via `waitUntil` where available, otherwise
+fail-open under a bounded timeout) while `enforce` checks `primary_email`'s domain SSO
+synchronously and refuses a mismatch. Released clients keep their legacy profile key for kilo-api
+and Session Ingest calls until the phase 5 client releases; no compatibility credential exists.
+The criterion 4 measure counts legacy profile-key issuance as a released-app path, labelled
+separately from UTS-issued credentials.
 
 `/authorize` and `/token` apply the scope registry (`src/scopes/policy.ts`; the endpoints take it
 as a dependency: `utsScopeEntry` in every deployed Worker, plus the `fixture:*` scopes in the
@@ -1134,16 +1148,31 @@ development entry only):
 
 Resource indicators (RFC 8707) are exact strings: `urn:kilo:service:<audience>`, or an origin of
 the environment's table in `UTS_RESOURCE_ORIGINS` (`@kilocode/uts-contracts`), which maps each
-origin to its audience. Production lists the web app (`kilo-api`), the issuer (`uts`), the AI
-gateway (`https://ai-gateway.kilo.ai`, `kilo-gateway`), the `*.kiloapps.io` origins of
-ai-attribution, session-sync, notifications, events and chat, and the `*.kilosessions.ai` origins
-of session ingest, data export, the git token service and the cloud agent; development
-lists loopback origins only (the AI gateway on `http://localhost:3010`). The gateway's origin is
-the one its deploy targets and the web app's rewrites name; a request that reaches it through
-`/api/gateway` on the web app still names that origin, never one read from `Host`. An origin in
-the table does not activate a service: the service proves its caller first.
+origin to its audience. Production lists the web app (`https://app.kilo.ai`, `kilo-api`), the
+issuer (`https://uts.kiloapps.io`, `uts`), the AI gateway (`https://ai-gateway.kilo.ai`,
+`kilo-gateway`), the `*.kiloapps.io` origins of auto-routing
+(`https://auto-routing.kiloapps.io`), ai-attribution (`https://ai-attribution.kiloapps.io`),
+session-sync (`https://session-sync.kiloapps.io`), notifications
+(`https://notifications.kiloapps.io`), events (`https://events.kiloapps.io`), latency-ingest
+(`https://latency.kiloapps.io`), chat (`https://chat.kiloapps.io`), pages
+(`https://pages.kiloapps.io`) and pages-dev (`https://pages-dev.kiloapps.io`), the
+`*.kilosessions.ai` origins of session ingest, data export, the git token service and the cloud
+agent, the path-bearing MCP resource `https://mcp.kiloapps.io/mcp` (`kilo-mcp`), sts
+(`https://sts.kilo-sts.dev`) and the internal-read-proxy origin. Development lists loopback
+origins only, on the local stack's ports (shifted by `KILO_PORT_OFFSET`): the web app (3000,
+`kilo-api`), AI gateway (3010, `kilo-gateway`), the local issuer (8800, `uts`), auto-routing
+(8810), ai-attribution (8787), session-sync (8817), notifications (8804), events (8809),
+latency-ingest (8816), chat (8808), session-ingest (8821), data export (8818), the git token
+service (8802), cloud-agent-next (8794), the path-bearing MCP resource with path `/mcp` (8815,
+`kilo-mcp`), sts (8825) and internal-read-proxy (8828), with no pages or pages-dev entries. The
+gateway's origin is the one its deploy targets and the web app's rewrites name; a request that
+reaches it through `/api/gateway` on the web app still names that origin, never one read from
+`Host`. An origin in the table does not activate a service: the service proves its caller first.
 `protectedResourceMetadataFor` builds a resource's RFC 9728 metadata from the same table. Another
-environment's origin, a path, a trailing slash or a query answers `invalid_target`.
+environment's origin, an unregistered path (including any path other than the exact `/mcp` URL
+for `kilo-mcp`), a trailing slash or a query answers `invalid_target`; only the gateway's fixed
+paths in `KILO_GATEWAY_ENDPOINT_PATHS` and `KILO_GATEWAY_PROFILE_PATH` are also accepted as
+exact-path URLs on the gateway origin.
 
 `kilo-gateway:inference` is the gateway's one scope: inference and the authenticated model catalog
 and validation reads, for the CLI and the mobile app, 10 minutes, no step-up, no session, no
@@ -2514,9 +2543,13 @@ In this order:
    client secrets under `absent` or `empty`, so the bundle held a value for each before any client
    id needed it.
 3. **Readiness gate: the new Discord secret served** before the Discord client id merges.
-   Production's `SIGNIN_DISCORD_CLIENT_SECRET` is version 3 in `/workloads/uts`, written at
-   2026-11-28T13:32:16Z; an earlier version is the legacy registration's secret, which Discord
-   refuses for the new client id. Run all three checks at gate time, against production:
+   This version-3 check in `/workloads/uts` was the historical pre-alias readiness gate:
+   production then held `SIGNIN_DISCORD_CLIENT_SECRET` as version 3 in `/workloads/uts`, written
+   at 2026-11-28T13:32:16Z, and an earlier version is the legacy registration's secret, which
+   Discord refuses for the new client id. Production now aliases
+   `SIGNIN_DISCORD_CLIENT_SECRET` to `/shared/DISCORD_OAUTH_CLIENT_SECRET` per
+   `services/sts/policy/uts.yaml`; the checks below describe that historical gate only. Run all
+   three checks at gate time, against production:
    - **Version 3 is still the latest:** the secrets manager's metadata for
      `SIGNIN_DISCORD_CLIENT_SECRET` in production's `/workloads/uts` shows version 3 as the
      current version. Read the metadata only, never the value.
