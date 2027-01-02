@@ -14,6 +14,7 @@ import {
   readNativeConversation,
 } from './native-conversation-source';
 import { z } from 'zod';
+import type * as SessionIngestContracts from '@kilocode/session-ingest-contracts';
 
 jest.mock('./native-sync-snapshot', () => ({
   ...jest.requireActual<typeof NativeSnapshotModule>('./native-sync-snapshot'),
@@ -4839,4 +4840,112 @@ test('listSessions exchanges an organization grant when organizationID is provid
     'Bearer grant:personal',
     'Bearer grant:personal',
   ]);
+});
+
+test('derives live-protocol limits, statuses, and error codes from the shared contracts', async () => {
+  await jest.isolateModulesAsync(async () => {
+    jest.doMock('@kilocode/session-ingest-contracts', () => {
+      const actual = jest.requireActual<typeof SessionIngestContracts>(
+        '@kilocode/session-ingest-contracts'
+      );
+      return {
+        ...actual,
+        PRESENCE_COMMAND_TIMEOUT_MS: 250,
+        RELAY_COMMAND_STATUSES: ['queued', 'delivered'],
+        SESSION_SYNC_ERROR_STATUS: { ...actual.SESSION_SYNC_ERROR_STATUS, session_not_found: 418 },
+      };
+    });
+    const { NativeSyncClient: IsolatedClient, NativeSyncError: IsolatedError } =
+      await import('./native-sync');
+    const fetcher = jest.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname;
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      if (path.endsWith('/exchange'))
+        return Response.json({
+          token: 'grant',
+          expiresAt: new Date(Date.now() + 300_000).toISOString(),
+        });
+      if (path.endsWith('ticket'))
+        return Response.json({
+          ticket: 'private-ticket',
+          expiresAt: new Date(Date.now() + 90_000).toISOString(),
+        });
+      return Response.json({
+        commandID: body.commandID ?? path.slice(path.lastIndexOf('/') + 1),
+        status: 'queued',
+      });
+    });
+    const client = new IsolatedClient({
+      baseUrl: 'https://sync.test',
+      getCredential: async () => 'kilo-credential',
+      fetch: fetcher,
+      WebSocket: FakeSocket,
+    });
+
+    FakeSocket.sockets = [];
+    const presence = client.connectPresence(() => {});
+    await flush();
+    const presenceSocket = connectedSocket();
+    presenceSocket.frame('hello', hello());
+    presenceSocket.frame('instances', {
+      instances: [
+        {
+          instanceID: 'host',
+          tenant: { type: 'user', id: 'u' },
+          online: true,
+          advertisement: { name: 'Host', projectName: 'Demo', kind: 'remote', sessions: [] },
+        },
+      ],
+    });
+    await flush();
+    const presenceOutcome = trackOutcome(presence.command('host', 'list_models'));
+    await jest.advanceTimersByTimeAsync(249);
+    expect(presenceOutcome.code).toBe('pending');
+    await jest.advanceTimersByTimeAsync(1);
+    await flush();
+    expect(presenceOutcome.code).toBe('resolved');
+    presence.close();
+
+    FakeSocket.sockets = [];
+    snapshot.mockReset();
+    snapshot.mockResolvedValue({
+      position: 0,
+      revision: 1,
+      session: sessionMetadata,
+      entities: [],
+      messages: [],
+    });
+    let sessionState: NativeSessionState | undefined;
+    const session = client.connectSession('ses_a', value => {
+      sessionState = value;
+    });
+    await flush();
+    const sessionSocket = connectedSocket();
+    sessionSocket.frame('hello', hello());
+    await flush();
+    const commandID = await session.sendMessage('go', { queueIfOffline: true });
+    expect(sessionState?.commands[commandID]).toBe('queued');
+    sessionSocket.frame('command_status', { commandID, status: 'expired' });
+    await flush();
+    expect(sessionState?.commands[commandID]).toBe('queued');
+    session.close();
+
+    FakeSocket.sockets = [];
+    snapshot.mockReset();
+    snapshot.mockRejectedValue(new IsolatedError('session_not_found', 418));
+    let missingState: NativeSessionState | undefined;
+    const missing = client.connectSession('ses_a', value => {
+      missingState = value;
+    });
+    await flush();
+    for (let index = 0; index < 4; index++) {
+      connectedSocket(index).frame('hello', hello());
+      await flush();
+      expect(missingState?.snapshotFailure).toBeUndefined();
+      await jest.advanceTimersByTimeAsync(2001);
+      await flush();
+    }
+    expect(snapshot).toHaveBeenCalledTimes(4);
+    missing.close();
+  });
 });

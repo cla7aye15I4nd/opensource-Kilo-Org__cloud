@@ -1,5 +1,10 @@
+import {
+  RELAY_COMMAND_STATUSES,
+  SESSION_SYNC_ERROR_STATUS,
+} from '@kilocode/session-ingest-contracts';
 import { expect, it } from 'vitest';
 
+import { relayCommands } from './db/relay-sqlite-schema';
 import { failureResponse, OVERLOADED_RETRY_AFTER_MS, RETRY_AFTER } from './http-error';
 import rateLimitPolicyTable from './rate-limit-policies.json';
 import { ERROR_STATUS, errorBody, type SyncError } from './protocol';
@@ -10,6 +15,11 @@ const retryable: Array<[SyncError['code'], string]> = [
   ['tenant_unavailable', '60'],
   ['rate_limited', RATE_LIMIT_RETRY_AFTER],
 ];
+
+it('reuses the shared live-protocol error statuses and relay command statuses', () => {
+  expect(ERROR_STATUS).toBe(SESSION_SYNC_ERROR_STATUS);
+  expect(relayCommands.status.enumValues).toEqual(RELAY_COMMAND_STATUSES);
+});
 
 it('derives retryable Retry-After values from the canonical definitions', () => {
   expect(RETRY_AFTER).toEqual({
