@@ -453,9 +453,8 @@ export type OrganizationAccessWithOrganization = ResolvedOrganizationAccess & {
  * - Every other staff path passes {@link requireOrganizationStaffAuthority}:
  *   primary role, browser session and network first, then the liveness and
  *   grant checks, and the step-up proof only once those approved the request.
- * - OFF then keeps today's `is_admin` -> `owner` shortcut.
- * - ON admits only an active, allowlisted `SupportContext`, and never over an
- *   existing membership.
+ * - Staff admission requires an active, allowlisted `SupportContext` and never
+ *   elevates over an existing membership.
  */
 export async function resolveOrganizationAccess(
   ctx: OrganizationAccessContext,
@@ -876,17 +875,11 @@ function groupRolesByOrganization(rows: CallerRoleRow[]): Map<string, Organizati
  * its children; only live organizations contribute rows). Organizations
  * without such a role are absent from the returned map.
  *
- * With support access OFF, a platform admin whose memberships do not give an
- * allowed role in every requested organization passes the staff admission
- * once for the batch (`support_read`, no single organization target), and
- * then every live organization (not deleted) gets `owner`; the elevation is
- * recorded once with reason `organization_access_batch`. Only queries batch
- * organization roles: a write needs a proof bound to one organization, so a
- * staff batch outside a query is refused.
- *
- * This batch path never consults a support grant. Grants are resolved per
- * organization by {@link resolveOrganizationAccess} against the procedure
- * allowlist, even when a procedure also accepts a batch of organizations.
+ * This batch path only resolves direct and inherited membership roles. It
+ * never consults a support grant or elevates a platform admin: grants are
+ * resolved per organization by {@link resolveOrganizationAccess} against the
+ * procedure allowlist, even when a procedure also accepts a batch of
+ * organizations.
  */
 export async function getOrganizationsAccessRoles(
   ctx: OrganizationAccessContext,
