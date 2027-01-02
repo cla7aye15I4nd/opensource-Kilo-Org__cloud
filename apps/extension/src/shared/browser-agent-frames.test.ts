@@ -217,6 +217,10 @@ const evaluateInTooLargePage: CdpHandler = params => ({
       : { subtype: 'null', type: 'object', value: null },
 });
 
+/** Serves the main frame's tree only when the call is not frame-addressed, as a protocol that refuses `frameId`. */
+const mainTreeWithoutFrameAddress: CdpHandler = params =>
+  params?.['frameId'] === undefined ? MAIN_TREE : undefined;
+
 describe('frame tree reading', () => {
   it('flattens parent and child frames with their origins', async () => {
     const session = createFakeSession({ 'Page.getFrameTree': () => frameTreePayload(FRAMES) });
@@ -472,6 +476,23 @@ describe('scoped snapshot', () => {
     expect(capture.text).toContain('- text: card marker-42');
     expect(capture.text).not.toContain('Submit');
     expect(capture.withheldFrames).toStrictEqual([]);
+  });
+
+  it('tags the main frame’s nodes when a targeted child frame falls back to the tab’s tree', async () => {
+    const session = createFakeSession({
+      'Accessibility.getFullAXTree': mainTreeWithoutFrameAddress,
+      'Page.createIsolatedWorld': () => ({ executionContextId: 5 }),
+      'Page.getFrameTree': () => frameTreePayload(FRAMES),
+      'Runtime.evaluate': () => ({ result: { value: '{"hidden":[],"values":[]}' } }),
+    });
+
+    const capture = await captureAgentAriaSnapshot(
+      session,
+      { readableOrigins: ['https://app.example.com', 'https://pay.example.com'] },
+      { rootFrameId: 'f1' }
+    );
+
+    expect(capture.refs).toContainEqual({ backendNodeId: 2, owningFrameId: 'main', ref: 'e2' });
   });
 
   it('fails closed when the targeted frame itself is withheld', async () => {
@@ -860,6 +881,45 @@ describe('scoped snapshot', () => {
       { depth: 1, name: 'Widget', role: 'RootWebArea' },
       { depth: 2, name: 'Pay', ref: 'e31', role: 'button' },
       withheldFrameLine('https://ads.example.com', 1, 'e20'),
+    ]);
+  });
+
+  it('tags each ref with the document frame whose tree emitted it', () => {
+    const topNodes = [
+      { childIds: ['2', '3', '4'], nodeId: '1', role: { value: 'RootWebArea' } },
+      { backendDOMNodeId: 2, name: { value: 'Submit' }, nodeId: '2', role: { value: 'button' } },
+      {
+        backendDOMNodeId: 10,
+        name: { value: 'Pay widget' },
+        nodeId: '3',
+        role: { value: 'Iframe' },
+      },
+      {
+        backendDOMNodeId: 20,
+        name: { value: 'Ad' },
+        nodeId: '4',
+        role: { value: 'Iframe' },
+      },
+    ];
+    const widgetTree = [
+      { backendDOMNodeId: 31, name: { value: 'Pay' }, nodeId: '1', role: { value: 'button' } },
+    ];
+
+    const snapshot = buildScopedSnapshot({
+      ownerFrameByBackendNodeId: new Map([
+        [10, 'f1'],
+        [20, 'f2'],
+      ]),
+      readableTrees: new Map([['f1', widgetTree]]),
+      topFrameId: 'main',
+      topNodes,
+      withheld: new Map([['f2', 'https://ads.example.com']]),
+    });
+
+    expect(snapshot.refs).toStrictEqual([
+      { backendNodeId: 2, owningFrameId: 'main', ref: 'e2' },
+      { backendNodeId: 31, owningFrameId: 'f1', ref: 'e31' },
+      { backendNodeId: 20, owningFrameId: 'main', ref: 'e20' },
     ]);
   });
 
