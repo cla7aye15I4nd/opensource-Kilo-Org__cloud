@@ -746,11 +746,9 @@ jobs:
             scripts/email-literal-guardrail.test.mjs \
             scripts/spend-writer-audit.test.mjs
 
-  # Browser ACL privileges use a Docker-driven Postgres proof, so this check
-  # stays on a Blacksmith runner and runs only when the ACL inputs changed.
   browser-acl:
     needs: changes
-    if: needs.changes.outputs.main_reused != 'true' && needs.changes.outputs.browser_acl == 'true'
+    if: (vars.CI_LEGACY_GHA_SHARDS == 'true' || needs.changes.outputs.force_full == 'true') && needs.changes.outputs.main_reused != 'true' && needs.changes.outputs.browser_acl == 'true'
     runs-on: ${{ vars.RUNNER_DEFAULT_LABEL || 'blacksmith-2vcpu-ubuntu-2404-arm' }}
     timeout-minutes: 15
     steps:

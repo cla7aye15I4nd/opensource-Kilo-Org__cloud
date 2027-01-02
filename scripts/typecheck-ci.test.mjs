@@ -1521,7 +1521,7 @@ test('path-gated jobs run only when their changed inputs need them', () => {
   assert.equal(acl.needs, 'changes');
   assert.equal(
     acl.if,
-    "needs.changes.outputs.main_reused != 'true' && needs.changes.outputs.browser_acl == 'true'"
+    "(vars.CI_LEGACY_GHA_SHARDS == 'true' || needs.changes.outputs.force_full == 'true') && needs.changes.outputs.main_reused != 'true' && needs.changes.outputs.browser_acl == 'true'"
   );
   const aclStep = acl.steps.find(step => step.name === 'Check browser table privileges');
   assert.equal(aclStep?.run, 'bash services/sts/sql/browser-acl/check-browser-acl.sh');

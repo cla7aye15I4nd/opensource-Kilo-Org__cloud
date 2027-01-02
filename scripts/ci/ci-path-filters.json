@@ -248,6 +248,8 @@
     "services/*/wrangler.jsonc",
     "services/notifications/src/secrets.ts",
     "services/sts/policy/**",
+    "services/sts/sql/browser-acl/run-sidecar-sql.mjs",
+    "services/sts/sql/browser-acl/run-sidecar-sql.test.mjs",
     "services/sts/src/policy/schema.ts",
     "services/sts/src/policy/local.ts",
     "services/auto-routing/.dev.vars.example",
