@@ -14,6 +14,8 @@ import {
 } from '@kilocode/cloud-agent-profile';
 import type { EnvironmentBuildLogs } from '@cloud-agent-shared/environment-build-status';
 import { useRawTRPCClient, useTRPC } from '@/lib/trpc/utils';
+import { useUtsBrowserStatus } from '@/components/auth/uts-browser-status-context';
+import { scopeViewerQueryKey } from '@/lib/auth/viewer-query-cache';
 
 export type { EnvironmentResponse, EnvironmentSecretChange, EnvironmentSummary };
 
@@ -180,19 +182,32 @@ export function useEnvironmentBuildLogs(
   const trpc = useTRPC();
   const trpcClient = useRawTRPCClient();
   const queryClient = useQueryClient();
+  const uts = useUtsBrowserStatus();
+  const viewerId = uts?.viewerUser?.id;
+  const viewerGate =
+    uts === null ||
+    (uts.status === 'authenticated' && uts.viewerRetained !== false && Boolean(viewerId));
   const input = { organizationId, environmentId: environmentId ?? '', buildId: buildId ?? '' };
   const queryOptions = trpc.cloudEnvironments.buildLogs.queryOptions(input, {
-    enabled: enabled && !!environmentId && !!buildId,
+    enabled: enabled && !!environmentId && !!buildId && viewerGate,
     refetchInterval: query => {
       if (query.state.data?.complete === true) return false;
       return live || query.state.data !== undefined ? BUILD_POLL_MS : false;
     },
   });
+  const queryKey =
+    uts === null
+      ? queryOptions.queryKey
+      : scopeViewerQueryKey(queryOptions.queryKey, {
+          viewer: viewerId ?? null,
+          reset: uts.identityReset ?? 0,
+        });
 
   return useQuery({
     ...queryOptions,
+    queryKey,
     queryFn: async ({ signal }) => {
-      const cached = queryClient.getQueryData<EnvironmentBuildLogs>(queryOptions.queryKey);
+      const cached = queryClient.getQueryData<EnvironmentBuildLogs>(queryKey);
       if (!cached || cached.buildId !== input.buildId) {
         return trpcClient.cloudEnvironments.buildLogs.query(input, { signal });
       }

@@ -35,6 +35,8 @@ import {
   USAGE_QUERY_TRPC_OPTIONS,
   USAGE_STALE_TIME_MS,
   shouldRetryUsageQuery,
+  useUsageQueryGateLoading,
+  useUsageQueryOptions,
   type DateRange,
   type PersonalScope,
   type UsageFilters,
@@ -96,7 +98,7 @@ export function FilterGeneratorPopover({
   const dimensionOptions = dimensionOptionsFor(canFilterByUser);
 
   const trpc = useTRPC();
-  const { data: breakdown, isLoading } = useQuery({
+  const queryOptions = useUsageQueryOptions({
     ...trpc.usageAnalytics.getBreakdown.queryOptions(
       {
         ...commonFilters({
@@ -123,6 +125,10 @@ export function FilterGeneratorPopover({
     retry: shouldRetryUsageQuery,
     staleTime: USAGE_STALE_TIME_MS,
   });
+  const { data: breakdown, isLoading } = useUsageQueryGateLoading(
+    useQuery(queryOptions),
+    queryOptions
+  );
 
   const suggestions = useMemo(
     () =>

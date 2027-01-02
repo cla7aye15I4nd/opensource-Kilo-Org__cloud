@@ -1,4 +1,5 @@
 import { Suspense } from 'react';
+import { headers } from 'next/headers';
 import { dehydrate, HydrationBoundary, QueryClient } from '@tanstack/react-query';
 import { createTRPCOptionsProxy } from '@trpc/tanstack-react-query';
 import { TRPCError } from '@trpc/server';
@@ -11,6 +12,7 @@ import { getServerComponentAuth } from '@/lib/auth/server-component-auth';
 import { reportServerPrefetchError, runBoundedServerPrefetch } from '@/lib/trpc/server-prefetch';
 import { toURLSearchParams } from '@/lib/utils';
 import { withUsageReadScope } from '@/lib/usage-analytics/read-scope';
+import { scopeViewerQueryKey } from '@/lib/auth/viewer-query-cache';
 import { OrganizationByPageLayout } from '@/components/organizations/OrganizationByPageLayout';
 import { UsageAnalyticsDashboard } from '@/components/usage-analytics/UsageAnalyticsDashboard';
 import { isSalesDemoOrganizationSettings } from '@/lib/organizations/sales-demo-settings';
@@ -106,10 +108,14 @@ async function OrganizationUsageStatsPageContent({
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: Infinity } },
   });
+  // Client-side navigations trigger RSC requests that re-render this page while
+  // the mounted dashboard hooks already hold these queries, so only prefetch
+  // on initial document loads.
   await runBoundedServerPrefetch({
     queryClient,
     timeoutMs: USAGE_DETAILS_PREFETCH_TIMEOUT_MS,
     prefetch: async ({ isTimedOut, deadlineAt }) => {
+      if ((await headers()).get('rsc') === '1') return;
       // getServerComponentAuth is request-cached, so this reuses the identity
       // already resolved by the layout instead of authenticating again.
       const auth = await getServerComponentAuth();
@@ -120,13 +126,23 @@ async function OrganizationUsageStatsPageContent({
           if (isTimedOut() || Date.now() >= deadlineAt) return;
           const trpc = createTRPCOptionsProxy({ router: rootRouter, ctx, queryClient });
           const requestOptions = { trpc: { abortOnUnmount: true } };
+          const withViewerScope = <T extends { queryKey: readonly unknown[] }>(options: T): T =>
+            ({
+              ...options,
+              queryKey: scopeViewerQueryKey(options.queryKey, {
+                viewer: auth.user?.id ?? null,
+                reset: 0,
+              }),
+            }) as T;
           const queries: Array<() => Promise<unknown>> = [];
           if (!isAllOrgsScope && effectiveOrgId !== null) {
             queries.push(() =>
               queryClient.query(
-                trpc.usageAnalytics.getCoverage.queryOptions(
-                  { organizationId: effectiveOrgId },
-                  requestOptions
+                withViewerScope(
+                  trpc.usageAnalytics.getCoverage.queryOptions(
+                    { organizationId: effectiveOrgId },
+                    requestOptions
+                  )
                 )
               )
             );
@@ -134,9 +150,11 @@ async function OrganizationUsageStatsPageContent({
           if (isOrgAdmin) {
             queries.push(() =>
               queryClient.query(
-                trpc.usageAnalytics.getScopeOrganizations.queryOptions(
-                  { organizationId: organization.id },
-                  requestOptions
+                withViewerScope(
+                  trpc.usageAnalytics.getScopeOrganizations.queryOptions(
+                    { organizationId: organization.id },
+                    requestOptions
+                  )
                 )
               )
             );
@@ -158,20 +176,22 @@ async function OrganizationUsageStatsPageContent({
             const tableGroupBy = state.groupBy === 'none' ? [] : [state.groupBy];
             queries.push(() =>
               queryClient.query(
-                trpc.usageAnalytics.getDashboard.queryOptions(
-                  {
-                    ...common,
-                    metric: state.chartMetric,
-                    splitBy,
-                    tableGroupBy,
-                    tableLimit: USAGE_BREAKDOWN_LIMITS.table,
-                    includeUserBreakdown: isOrgWideView,
-                    featureLimit: USAGE_BREAKDOWN_LIMITS.feature,
-                    modelLimit: USAGE_BREAKDOWN_LIMITS.model,
-                    projectLimit: USAGE_BREAKDOWN_LIMITS.project,
-                    userLimit: USAGE_BREAKDOWN_LIMITS.user,
-                  },
-                  requestOptions
+                withViewerScope(
+                  trpc.usageAnalytics.getDashboard.queryOptions(
+                    {
+                      ...common,
+                      metric: state.chartMetric,
+                      splitBy,
+                      tableGroupBy,
+                      tableLimit: USAGE_BREAKDOWN_LIMITS.table,
+                      includeUserBreakdown: isOrgWideView,
+                      featureLimit: USAGE_BREAKDOWN_LIMITS.feature,
+                      modelLimit: USAGE_BREAKDOWN_LIMITS.model,
+                      projectLimit: USAGE_BREAKDOWN_LIMITS.project,
+                      userLimit: USAGE_BREAKDOWN_LIMITS.user,
+                    },
+                    requestOptions
+                  )
                 )
               )
             );

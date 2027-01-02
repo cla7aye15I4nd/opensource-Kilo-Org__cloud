@@ -1,3 +1,4 @@
+import { headers } from 'next/headers';
 import { notFound } from 'next/navigation';
 import { dehydrate, HydrationBoundary, QueryClient } from '@tanstack/react-query';
 import { createTRPCOptionsProxy } from '@trpc/tanstack-react-query';
@@ -7,6 +8,7 @@ import { rootRouter } from '@/routers/root-router';
 import { getServerComponentAuth } from '@/lib/auth/server-component-auth';
 import { reportServerPrefetchError, runBoundedServerPrefetch } from '@/lib/trpc/server-prefetch';
 import { withUsageReadScope } from '@/lib/usage-analytics/read-scope';
+import { scopeViewerQueryKey } from '@/lib/auth/viewer-query-cache';
 import { periodToDateRange } from '@/components/usage-analytics/date-range';
 import { toURLSearchParams } from '@/lib/utils';
 import { defaultGranularityForPeriod } from '@/components/usage-analytics/dashboard-state';
@@ -49,7 +51,10 @@ export default async function OrganizationSubOrganizationSectionPage({
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: Infinity } },
   });
-  if (section !== 'distribute-funds') {
+  // Client-side navigations trigger RSC requests that re-render this page while
+  // the mounted client hooks already hold these queries, so only prefetch on
+  // initial document loads.
+  if (section !== 'distribute-funds' && (await headers()).get('rsc') !== '1') {
     await runBoundedServerPrefetch({
       queryClient,
       timeoutMs: SUB_ORGANIZATIONS_PREFETCH_TIMEOUT_MS,
@@ -67,8 +72,8 @@ export default async function OrganizationSubOrganizationSectionPage({
             const dateRange = periodToDateRange(DEFAULT_USAGE_PERIOD);
             const granularity = defaultGranularityForPeriod(DEFAULT_USAGE_PERIOD);
             const queryOptions = { trpc: { abortOnUnmount: true } };
-            const thirtyDayUsage = () =>
-              trpc.organizations.subOrganizations.usage.queryOptions(
+            const thirtyDayUsage = () => {
+              const options = trpc.organizations.subOrganizations.usage.queryOptions(
                 {
                   organizationId: id,
                   startDate: dateRange.startDate,
@@ -77,6 +82,14 @@ export default async function OrganizationSubOrganizationSectionPage({
                 },
                 queryOptions
               );
+              return {
+                ...options,
+                queryKey: scopeViewerQueryKey(options.queryKey, {
+                  viewer: auth.user?.id ?? null,
+                  reset: 0,
+                }),
+              };
+            };
 
             const queries: Array<() => Promise<unknown>> = (() => {
               switch (section) {

@@ -15,6 +15,7 @@ import {
   type CustomRouterSummary,
 } from '@kilocode/auto-routing-contracts';
 import { adminFetch } from '@/lib/admin/admin-fetch';
+import { scopeViewerQueryKey, type ViewerQueryScope } from '@/lib/auth/viewer-query-cache';
 
 export const BASE_ROUTER_OPTIONS: Array<{ value: AutoRouter; label: string }> = [
   { value: 'efficient', label: 'Efficient' },
@@ -29,8 +30,12 @@ export const MODE_OPTIONS: Array<{ value: AutoRoutingMode; label: string }> = [
 
 export const CUSTOM_ROUTERS_POLL_INTERVAL_MS = 15_000;
 
-export function customRoutersQueryKey(organizationId: string | undefined) {
-  return ['auto-routing-custom-routers', organizationId ?? 'personal'] as const;
+export function customRoutersQueryKey(
+  organizationId: string | undefined,
+  viewerScope?: ViewerQueryScope
+) {
+  const queryKey = ['auto-routing-custom-routers', organizationId ?? 'personal'] as const;
+  return viewerScope ? scopeViewerQueryKey(queryKey, viewerScope) : queryKey;
 }
 
 function withOrganization(path: string, organizationId: string | undefined): string {

@@ -18,6 +18,7 @@ import {
 } from '@/components/usage-analytics/dashboard-state';
 import { rootRouter } from '@/routers/root-router';
 import { withUsageReadScope } from '@/lib/usage-analytics/read-scope';
+import { scopeViewerQueryKey } from '@/lib/auth/viewer-query-cache';
 import { toURLSearchParams } from '@/lib/utils';
 
 /** A slow backend must not hold the page; the client loads what the server did not. */
@@ -106,8 +107,15 @@ export default async function UsagePage({
           const ctx = await createTRPCContext({ resolvedAuth: auth });
           if (Date.now() >= deadlineAt) return;
           const trpc = createTRPCOptionsProxy({ router: rootRouter, ctx, queryClient });
+          const dashboardOptions = trpc.usageAnalytics.getDashboard.queryOptions(inputs.dashboard);
           const results = await Promise.allSettled([
-            queryClient.query(trpc.usageAnalytics.getDashboard.queryOptions(inputs.dashboard)),
+            queryClient.query({
+              ...dashboardOptions,
+              queryKey: scopeViewerQueryKey(dashboardOptions.queryKey, {
+                viewer: user.id,
+                reset: 0,
+              }),
+            }),
           ]);
           for (const result of results) {
             if (

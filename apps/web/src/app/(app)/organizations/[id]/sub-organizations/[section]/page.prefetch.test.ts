@@ -11,6 +11,7 @@ const AUTH = { user: { id: 'user-1' } };
 const QUERY_OPTIONS = { trpc: { abortOnUnmount: true } };
 
 const mockGetServerComponentAuth = jest.fn<() => Promise<Record<string, unknown>>>();
+const mockHeaders = jest.fn<() => Promise<Headers>>();
 const mockCreateTRPCContext =
   jest.fn<(opts?: { resolvedAuth?: unknown }) => Promise<Record<string, unknown>>>();
 const mockCaptureException = jest.fn();
@@ -54,6 +55,7 @@ const mockCreateTRPCOptionsProxy = jest.fn((_args: unknown) => ({
 }));
 
 jest.mock('@sentry/nextjs', () => ({ captureException: mockCaptureException }));
+jest.mock('next/headers', () => ({ headers: mockHeaders }));
 jest.mock('@/lib/auth/server-component-auth', () => ({
   getServerComponentAuth: mockGetServerComponentAuth,
 }));
@@ -91,6 +93,7 @@ describe('OrganizationSubOrganizationSectionPage prefetch', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockGetServerComponentAuth.mockResolvedValue(AUTH);
+    mockHeaders.mockResolvedValue(new Headers());
     mockCreateTRPCContext.mockResolvedValue({ user: { id: 'user-1' } });
   });
 
@@ -212,6 +215,17 @@ describe('OrganizationSubOrganizationSectionPage prefetch', () => {
     expect(hydratedQueryCount(page)).toBe(1);
   });
 
+  it('skips the prefetch on RSC navigations that re-render the page', async () => {
+    mockHeaders.mockResolvedValue(new Headers({ rsc: '1' }));
+
+    const page = await loadPage('overview');
+
+    expect(mockGetServerComponentAuth).not.toHaveBeenCalled();
+    expect(mockCreateTRPCContext).not.toHaveBeenCalled();
+    expect(mockCreateTRPCOptionsProxy).not.toHaveBeenCalled();
+    expect(hydratedQueryCount(page)).toBe(0);
+  });
+
   it('performs no prefetch work on distribute-funds', async () => {
     const page = await loadPage('distribute-funds');
 
@@ -303,7 +317,12 @@ describe('OrganizationSubOrganizationSectionPage prefetch', () => {
       expect(cancelSpy).toHaveBeenCalled();
       expect(mockCaptureException).not.toHaveBeenCalled();
       expect(
-        hydratedQueryData(page, ['subOrganizations', 'usage', usageOptions.mock.calls[0]?.[0]])
+        hydratedQueryData(page, [
+          'subOrganizations',
+          'usage',
+          usageOptions.mock.calls[0]?.[0],
+          { viewer: 'user-1', reset: 0 },
+        ])
       ).toEqual({ usage: true });
 
       pending.reject(new Error('late overview failure'));

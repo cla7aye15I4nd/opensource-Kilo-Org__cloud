@@ -49,6 +49,19 @@ const ORGANIZATION_KILO_PASS_KEY = [
   { input: undefined, type: 'query' },
 ] as const;
 
+function viewerScopedKeys(viewer: string | null, reset = 0) {
+  return [
+    ['auto-routing-custom-routers', 'personal', { viewer, reset }],
+    [['usageAnalytics', 'getDashboard'], { input: {}, type: 'query' }, { viewer, reset }],
+    [
+      ['organizations', 'subOrganizations', 'usage'],
+      { input: {}, type: 'query' },
+      { viewer, reset },
+    ],
+    [['cloudEnvironments', 'buildLogs'], { input: {}, type: 'query' }, { viewer, reset }],
+  ] as const;
+}
+
 function viewerAnswer(email = 'person@example.com', id = 'u1'): Response {
   return Response.json({ id, google_user_name: 'Person', google_user_email: email });
 }
@@ -134,8 +147,11 @@ function ProfileScopeProbe({ seedReplacement }: { seedReplacement?: boolean }) {
   React.useEffect(() => {
     if (seedReplacement && viewer === 'u2') {
       queryClient.setQueryData(queryKey, ['replacement']);
+      for (const key of viewerScopedKeys(viewer, reset)) {
+        queryClient.setQueryData(key, { replacement: true });
+      }
     }
-  }, [queryClient, queryKey, seedReplacement, viewer]);
+  }, [queryClient, queryKey, seedReplacement, viewer, reset]);
   return null;
 }
 
@@ -157,6 +173,26 @@ function ProfileDataProbe() {
     'p',
     {
       'data-testid': 'profile-data',
+      'data-viewer': viewer ?? '',
+      'data-reset': String(reset),
+    },
+    query.data === undefined ? 'no data' : JSON.stringify(query.data)
+  );
+}
+
+function ViewerScopedProbe() {
+  const uts = useUtsBrowserStatus();
+  const viewer = uts?.viewerUser?.id ?? null;
+  const reset = uts?.identityReset ?? 0;
+  const queryKey = React.useMemo(
+    () => ['auto-routing-custom-routers', 'personal', { viewer, reset }] as const,
+    [viewer, reset]
+  );
+  const query = useQuery({ queryKey, queryFn: async () => ['fetched'], enabled: false });
+  return createElement(
+    'p',
+    {
+      'data-testid': 'viewer-scoped-data',
       'data-viewer': viewer ?? '',
       'data-reset': String(reset),
     },
@@ -276,6 +312,17 @@ describe('UtsSessionProvider revalidation', () => {
     if (!dom) throw new Error('Install the DOM before reading the profile probe');
     const node = dom.container.querySelector('[data-testid="profile-data"]');
     if (!node) throw new Error('Profile probe is missing');
+    return {
+      viewer: node.getAttribute('data-viewer') ?? '',
+      reset: node.getAttribute('data-reset') ?? '',
+      text: node.textContent ?? '',
+    };
+  }
+
+  function viewerScopedProbe() {
+    if (!dom) throw new Error('Install the DOM before reading the viewer-scoped probe');
+    const node = dom.container.querySelector('[data-testid="viewer-scoped-data"]');
+    if (!node) throw new Error('Viewer-scoped probe is missing');
     return {
       viewer: node.getAttribute('data-viewer') ?? '',
       reset: node.getAttribute('data-reset') ?? '',
@@ -733,6 +780,10 @@ describe('UtsSessionProvider revalidation', () => {
     ] as const;
     client?.setQueryData(auditReportKey, { status: 'ok' });
     client?.setQueryData(profileKey, []);
+    const scopedKeys = viewerScopedKeys('u1');
+    for (const key of scopedKeys) {
+      client?.setQueryData(key, { cached: true });
+    }
     client?.setQueryData(KILO_PASS_STATE_KEY, { subscription: null });
     client?.setQueryData(ORGANIZATION_KILO_PASS_KEY, { usage: 1 });
 
@@ -742,6 +793,9 @@ describe('UtsSessionProvider revalidation', () => {
     expect(client?.getQueryData(deviceKey)).toEqual({ status: 'empty' });
     expect(client?.getQueryData(auditReportKey)).toEqual({ status: 'ok' });
     expect(client?.getQueryData(profileKey)).toEqual([]);
+    for (const key of scopedKeys) {
+      expect(client?.getQueryData(key)).toEqual({ cached: true });
+    }
     expect(client?.getQueryData(KILO_PASS_STATE_KEY)).toEqual({ subscription: null });
 
     await act(async () => {
@@ -750,6 +804,9 @@ describe('UtsSessionProvider revalidation', () => {
     expect(client?.getQueryData(deviceKey)).toBeUndefined();
     expect(client?.getQueryData(auditReportKey)).toBeUndefined();
     expect(client?.getQueryData(profileKey)).toBeUndefined();
+    for (const key of scopedKeys) {
+      expect(client?.getQueryData(key)).toBeUndefined();
+    }
     expect(client?.getQueryData(KILO_PASS_STATE_KEY)).toBeUndefined();
     expect(client?.getQueryData(ORGANIZATION_KILO_PASS_KEY)).toEqual({ usage: 1 });
     expect(dom.document.querySelector('[data-testid="probe"]')?.getAttribute('data-reset')).toBe(
@@ -818,6 +875,10 @@ describe('UtsSessionProvider revalidation', () => {
     client?.setQueryData(oldProfileKey, ['previous']);
     client?.setQueryData(nullProfileKey, ['previous-null']);
     client?.setQueryData(unscopedProfileKey, ['previous-legacy']);
+    const oldScopedKeys = viewerScopedKeys('u1', 0);
+    const nullScopedKeys = viewerScopedKeys(null, 0);
+    for (const key of oldScopedKeys) client?.setQueryData(key, { cached: 'old' });
+    for (const key of nullScopedKeys) client?.setQueryData(key, { cached: 'null' });
     client?.setQueryData(KILO_PASS_STATE_KEY, { subscription: null });
 
     await act(async () => {
@@ -836,6 +897,8 @@ describe('UtsSessionProvider revalidation', () => {
     expect(client?.getQueryData(oldProfileKey)).toBeUndefined();
     expect(client?.getQueryData(nullProfileKey)).toBeUndefined();
     expect(client?.getQueryData(unscopedProfileKey)).toBeUndefined();
+    for (const key of oldScopedKeys) expect(client?.getQueryData(key)).toBeUndefined();
+    for (const key of nullScopedKeys) expect(client?.getQueryData(key)).toBeUndefined();
     expect(client?.getQueryData(KILO_PASS_STATE_KEY)).toBeUndefined();
 
     await act(async () => {
@@ -859,6 +922,8 @@ describe('UtsSessionProvider revalidation', () => {
       { viewer: 'u1', reset: 0 },
     ] as const;
     client?.setQueryData(oldProfileKey, ['previous']);
+    const oldScopedKeys = viewerScopedKeys('u1', 0);
+    for (const key of oldScopedKeys) client?.setQueryData(key, { cached: 'old' });
     await flush();
 
     const nextViewer = Promise.withResolvers<Response>();
@@ -875,8 +940,10 @@ describe('UtsSessionProvider revalidation', () => {
     await settle(() => probe().text === 'no identity', 'the viewer-less replacement');
     await flush();
     expect(client?.getQueryData(oldProfileKey)).toBeUndefined();
+    for (const key of oldScopedKeys) expect(client?.getQueryData(key)).toBeUndefined();
 
     client?.setQueryData(oldProfileKey, ['pending-same-viewer']);
+    for (const key of oldScopedKeys) client?.setQueryData(key, { cached: 'pending' });
     await act(async () => {
       nextViewer.resolve(viewerAnswer('person@example.com', 'u1'));
       await jest.advanceTimersByTimeAsync(25);
@@ -885,6 +952,7 @@ describe('UtsSessionProvider revalidation', () => {
     await settle(() => profileProbe().reset === '1', 'the same-viewer reset');
 
     expect(client?.getQueryData(oldProfileKey)).toBeUndefined();
+    for (const key of oldScopedKeys) expect(client?.getQueryData(key)).toBeUndefined();
     expect(profileProbe()).toMatchObject({ viewer: 'u1', reset: '1', text: 'no data' });
   });
 
@@ -907,6 +975,9 @@ describe('UtsSessionProvider revalidation', () => {
       { viewer: 'u2', reset: 0 },
     ] as const;
     client?.setQueryData(oldProfileKey, ['previous']);
+    const oldScopedKeys = viewerScopedKeys('u1', 0);
+    const replacementScopedKeys = viewerScopedKeys('u2', 0);
+    for (const key of oldScopedKeys) client?.setQueryData(key, { cached: 'old' });
     await flush();
 
     const nextViewer = Promise.withResolvers<Response>();
@@ -923,7 +994,9 @@ describe('UtsSessionProvider revalidation', () => {
     await settle(() => probe().text === 'no identity', 'the viewer-less replacement');
     await flush();
     expect(client?.getQueryData(oldProfileKey)).toBeUndefined();
+    for (const key of oldScopedKeys) expect(client?.getQueryData(key)).toBeUndefined();
     client?.setQueryData(replacementKey, ['replacement']);
+    for (const key of replacementScopedKeys) client?.setQueryData(key, { cached: 'new' });
 
     await act(async () => {
       nextViewer.resolve(viewerAnswer('other@example.com', 'u2'));
@@ -933,6 +1006,9 @@ describe('UtsSessionProvider revalidation', () => {
     await flush();
 
     expect(client?.getQueryData(replacementKey)).toEqual(['replacement']);
+    for (const key of replacementScopedKeys) {
+      expect(client?.getQueryData(key)).toEqual({ cached: 'new' });
+    }
     expect(profileProbe()).toMatchObject({ viewer: 'u2', reset: '0' });
   });
 
@@ -960,6 +1036,8 @@ describe('UtsSessionProvider revalidation', () => {
     client?.setQueryData(profileKey, []);
     client?.setQueryData(unscopedProfileKey, []);
     client?.setQueryData(nullViewerProfileKey, []);
+    const scopedKeys = viewerScopedKeys('u1', 0);
+    for (const key of scopedKeys) client?.setQueryData(key, { cached: true });
     client?.setQueryData(KILO_PASS_STATE_KEY, { subscription: null });
 
     await act(async () => {
@@ -976,6 +1054,7 @@ describe('UtsSessionProvider revalidation', () => {
     expect(client?.getQueryData(profileKey)).toBeUndefined();
     expect(client?.getQueryData(unscopedProfileKey)).toBeUndefined();
     expect(client?.getQueryData(nullViewerProfileKey)).toBeUndefined();
+    for (const key of scopedKeys) expect(client?.getQueryData(key)).toBeUndefined();
     expect(client?.getQueryData(KILO_PASS_STATE_KEY)).toBeUndefined();
   });
 
@@ -1056,6 +1135,8 @@ describe('UtsSessionProvider revalidation', () => {
     ] as const;
     client?.setQueryData(deviceKey, { status: 'empty' });
     client?.setQueryData(profileKey, []);
+    const oldScopedKeys = viewerScopedKeys('u1', 0);
+    for (const key of oldScopedKeys) client?.setQueryData(key, { cached: 'old' });
     client?.setQueryData(KILO_PASS_STATE_KEY, { subscription: null });
 
     await act(async () => {
@@ -1085,6 +1166,7 @@ describe('UtsSessionProvider revalidation', () => {
 
     expect(client?.getQueryData(deviceKey)).toBeUndefined();
     expect(client?.getQueryData(profileKey)).toBeUndefined();
+    for (const key of oldScopedKeys) expect(client?.getQueryData(key)).toBeUndefined();
     expect(client?.getQueryData(KILO_PASS_STATE_KEY)).toBeUndefined();
     expect(dom.document.querySelector('[data-testid="probe"]')?.getAttribute('data-reset')).toBe(
       '1'
@@ -1109,7 +1191,10 @@ describe('UtsSessionProvider revalidation', () => {
       { input: { profileId: 'profile-1' }, type: 'query' },
       { viewer: 'u2', reset: 0 },
     ] as const;
+    const previousScopedKeys = viewerScopedKeys('u1', 0);
+    const replacementScopedKeys = viewerScopedKeys('u2', 0);
     client?.setQueryData(previousKey, ['previous']);
+    for (const key of previousScopedKeys) client?.setQueryData(key, { cached: 'previous' });
 
     await act(async () => {
       jest.advanceTimersByTime(61_000);
@@ -1124,7 +1209,11 @@ describe('UtsSessionProvider revalidation', () => {
     await flush();
 
     expect(client?.getQueryData(previousKey)).toBeUndefined();
+    for (const key of previousScopedKeys) expect(client?.getQueryData(key)).toBeUndefined();
     expect(client?.getQueryData(replacementKey)).toEqual(['replacement']);
+    for (const key of replacementScopedKeys) {
+      expect(client?.getQueryData(key)).toEqual({ replacement: true });
+    }
     expect(dom.document.querySelector('[data-testid="probe"]')?.getAttribute('data-reset')).toBe(
       '0'
     );
@@ -1157,6 +1246,105 @@ describe('UtsSessionProvider revalidation', () => {
     expect(client?.getQueryData(legacyKey)).toBeUndefined();
     expect(client?.getQueryData(viewerKey)).toBeUndefined();
     expect(client?.getQueryData(otherKey)).toEqual({ organizationId: null });
+
+    await act(async () => {
+      peerCheck.resolve(endedAnswer());
+      await jest.advanceTimersByTimeAsync(25);
+    });
+    await settle(() => probe().status === 'unauthenticated', 'the peer sign-out answer');
+  });
+
+  test('a peer sign-out clears viewer-scoped router, usage, and build-log queries', async () => {
+    jest.useFakeTimers({ now: START });
+    dom = installDom();
+    const peerCheck = Promise.withResolvers<Response>();
+    answerInOrder(signedInAnswer, () => peerCheck.promise);
+    await mount();
+    const scopedKeys = viewerScopedKeys('u1', 0);
+    const otherKey = [
+      ['organizations', 'listSidebar'],
+      { input: undefined, type: 'query' },
+    ] as const;
+    for (const key of scopedKeys) {
+      client?.setQueryData(key, { cached: true });
+    }
+    client?.setQueryData(otherKey, { organizations: [] });
+
+    await act(async () => {
+      dispatchStorage('nextauth.message', PEER_SIGN_OUT);
+    });
+
+    for (const key of scopedKeys) {
+      expect(client?.getQueryData(key)).toBeUndefined();
+    }
+    expect(client?.getQueryData(otherKey)).toEqual({ organizations: [] });
+
+    await act(async () => {
+      peerCheck.resolve(endedAnswer());
+      await jest.advanceTimersByTimeAsync(25);
+    });
+    await settle(() => probe().status === 'unauthenticated', 'the peer sign-out answer');
+  });
+
+  test('a peer sign-out resets mounted viewer-scoped observers and cancels in-flight reads', async () => {
+    jest.useFakeTimers({ now: START });
+    dom = installDom();
+    const peerCheck = Promise.withResolvers<Response>();
+    answerInOrder(signedInAnswer, () => peerCheck.promise);
+    await mount(createElement(ViewerScopedProbe));
+    const routerKey = [
+      'auto-routing-custom-routers',
+      'personal',
+      { viewer: 'u1', reset: 0 },
+    ] as const;
+    const usageKey = [
+      ['usageAnalytics', 'getDashboard'],
+      { input: {}, type: 'query' },
+      { viewer: 'u1', reset: 0 },
+    ] as const;
+    client?.setQueryData(routerKey, ['cached']);
+    await settle(
+      () => viewerScopedProbe().text.includes('cached'),
+      'the restored viewer-scoped observation'
+    );
+
+    const late = Promise.withResolvers<{ summary: string }>();
+    let abortedSignal: AbortSignal | undefined;
+    const inFlight = client!
+      .fetchQuery({
+        queryKey: usageKey,
+        queryFn: ({ signal }) => {
+          abortedSignal = signal;
+          return late.promise;
+        },
+      })
+      .catch(error => error);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(client?.getQueryState(usageKey)?.fetchStatus).toBe('fetching');
+
+    await act(async () => {
+      dispatchStorage('nextauth.message', PEER_SIGN_OUT);
+    });
+    await flush();
+
+    expect(abortedSignal?.aborted).toBe(true);
+    for (const key of viewerScopedKeys('u1', 0)) {
+      expect(client?.getQueryData(key)).toBeUndefined();
+    }
+    await settle(
+      () => viewerScopedProbe().reset === '1' && viewerScopedProbe().text === 'no data',
+      'the re-keyed viewer-scoped observer'
+    );
+
+    late.resolve({ summary: 'late' });
+    await act(async () => {
+      await inFlight;
+      await jest.advanceTimersByTimeAsync(25);
+    });
+    expect(client?.getQueryData(usageKey)).toBeUndefined();
+    expect(client?.getQueryData(viewerScopedKeys('u1', 1)[1])).toBeUndefined();
 
     await act(async () => {
       peerCheck.resolve(endedAnswer());

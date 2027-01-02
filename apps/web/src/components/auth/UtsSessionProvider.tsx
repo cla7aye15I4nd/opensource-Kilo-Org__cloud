@@ -22,6 +22,7 @@ import { invalidateSidebarAccessQueries } from '@/lib/sidebar-access-queries';
 import { signedInDevicesRootQueryKey } from '@/lib/auth/signed-in-devices-query';
 import { clearAuditReportQueries } from '@/lib/security-agent/audit-report-query';
 import { clearAgentProfileQueries } from '@/lib/cloud-agent/profile-query-cache';
+import { clearViewerScopedQueries } from '@/lib/auth/viewer-query-cache';
 import {
   BROWSER_SESSION_CHECK_HEADER,
   browserSessionAnswerSchema,
@@ -260,6 +261,7 @@ export function UtsSessionProvider({ children }: PropsWithChildren) {
       if (!isPeerSignOutNotice(event.key, event.newValue)) return;
       clearSignedInDevices();
       clearAgentProfileQueries(queryClient);
+      clearViewerScopedQueries(queryClient);
       clearKiloPassQueries();
       if (!enabled) {
         // Legacy NextAuth mode owns a bare ['user'] query. Cancel any in-flight read, then
@@ -293,6 +295,7 @@ export function UtsSessionProvider({ children }: PropsWithChildren) {
       if (event.persisted) {
         clearSignedInDevices();
         clearAgentProfileQueries(queryClient);
+        clearViewerScopedQueries(queryClient);
         clearKiloPassQueries();
         // Re-key profile queries so mounted observers cannot keep rendering the previous view.
         bumpIdentityReset();
@@ -371,6 +374,7 @@ export function UtsSessionProvider({ children }: PropsWithChildren) {
       invalidateSidebarAccessQueries(queryClient, { refetchType: 'none' });
       clearSignedInDevices();
       clearAgentProfileQueries(queryClient);
+      clearViewerScopedQueries(queryClient);
       clearKiloPassQueries();
       lastSignedInViewerSessionRef.current = null;
       lastSignedInViewerIdRef.current = null;
@@ -401,9 +405,15 @@ export function UtsSessionProvider({ children }: PropsWithChildren) {
           clearAgentProfileQueries(queryClient, {
             keep: { viewer: currentViewerId, reset: nextReset },
           });
+          clearViewerScopedQueries(queryClient, {
+            keep: { viewer: currentViewerId, reset: nextReset },
+          });
         } else if (currentViewerId !== null) {
           // Preserve queries already created for the replacement viewer during this commit.
           clearAgentProfileQueries(queryClient, {
+            keep: { viewer: currentViewerId, reset: identityResetRef.current },
+          });
+          clearViewerScopedQueries(queryClient, {
             keep: { viewer: currentViewerId, reset: identityResetRef.current },
           });
         } else if (previousViewerId === null) {
@@ -412,9 +422,15 @@ export function UtsSessionProvider({ children }: PropsWithChildren) {
           clearAgentProfileQueries(queryClient, {
             keep: { viewer: null, reset: nextReset },
           });
+          clearViewerScopedQueries(queryClient, {
+            keep: { viewer: null, reset: nextReset },
+          });
         } else {
           // The replacement viewer has not resolved yet; preserve only its pending scope.
           clearAgentProfileQueries(queryClient, {
+            keep: { viewer: null, reset: identityResetRef.current },
+          });
+          clearViewerScopedQueries(queryClient, {
             keep: { viewer: null, reset: identityResetRef.current },
           });
         }
@@ -431,6 +447,9 @@ export function UtsSessionProvider({ children }: PropsWithChildren) {
           if (pending.previousViewerId === currentViewerId) {
             const nextReset = bumpIdentityReset();
             clearAgentProfileQueries(queryClient, {
+              keep: { viewer: currentViewerId, reset: nextReset },
+            });
+            clearViewerScopedQueries(queryClient, {
               keep: { viewer: currentViewerId, reset: nextReset },
             });
           }

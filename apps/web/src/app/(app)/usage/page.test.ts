@@ -176,9 +176,14 @@ describe('UsagePage overview prefetch', () => {
     expect(mockGetTimeseries).not.toHaveBeenCalled();
     expect(mockGetTable).not.toHaveBeenCalled();
     expect(hydratedState(page).queries).toHaveLength(1);
-    expect(hydratedQueryData(page, ['usageAnalytics', 'getDashboard', inputs.dashboard])).toEqual(
-      DASHBOARD_DATA
-    );
+    expect(
+      hydratedQueryData(page, [
+        'usageAnalytics',
+        'getDashboard',
+        inputs.dashboard,
+        { viewer: 'user-1', reset: 0 },
+      ])
+    ).toEqual(DASHBOARD_DATA);
     expect(
       collectElements(page).some(element => element.type === mockUsageAnalyticsDashboard)
     ).toBe(true);
@@ -248,9 +253,14 @@ describe('UsagePage overview prefetch', () => {
     expect(mockDashboardQueryOptions).toHaveBeenCalledWith(inputs.dashboard);
     expect(mockTimeseriesQueryOptions).not.toHaveBeenCalled();
     expect(mockTableQueryOptions).not.toHaveBeenCalled();
-    expect(hydratedQueryData(page, ['usageAnalytics', 'getDashboard', inputs.dashboard])).toEqual(
-      DASHBOARD_DATA
-    );
+    expect(
+      hydratedQueryData(page, [
+        'usageAnalytics',
+        'getDashboard',
+        inputs.dashboard,
+        { viewer: 'user-1', reset: 0 },
+      ])
+    ).toEqual(DASHBOARD_DATA);
   });
 
   it.each<{ name: string; searchParams: Record<string, string>; expected: boolean }>([
@@ -314,7 +324,12 @@ describe('UsagePage overview prefetch', () => {
     expect(hydratedState(page).queries).toHaveLength(0);
     const inputs = expectedInputs();
     expect(
-      hydratedQueryData(page, ['usageAnalytics', 'getDashboard', inputs.dashboard])
+      hydratedQueryData(page, [
+        'usageAnalytics',
+        'getDashboard',
+        inputs.dashboard,
+        { viewer: 'user-1', reset: 0 },
+      ])
     ).toBeUndefined();
   });
 

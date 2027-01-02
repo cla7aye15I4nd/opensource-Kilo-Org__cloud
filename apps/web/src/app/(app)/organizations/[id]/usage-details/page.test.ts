@@ -1,5 +1,5 @@
 import React, { Suspense } from 'react';
-import { QueryClient } from '@tanstack/react-query';
+import { HydrationBoundary, QueryClient } from '@tanstack/react-query';
 import { TRPCError } from '@trpc/server';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import {
@@ -29,6 +29,7 @@ const DASHBOARD_DATA = { summary: { costMicrodollars: 0 } };
 const AUTH = { user: { id: 'user-1' } };
 const QUERY_OPTIONS = { trpc: { abortOnUnmount: true } };
 const mockGetServerComponentAuth = jest.fn<() => Promise<Record<string, unknown>>>();
+const mockHeaders = jest.fn<() => Promise<Headers>>();
 const mockCreateTRPCContext =
   jest.fn<(opts?: { resolvedAuth?: unknown }) => Promise<Record<string, unknown>>>();
 const mockCaptureException = jest.fn();
@@ -91,6 +92,7 @@ const mockOrganizationByPageLayout = jest.fn((props: LayoutProps) => {
 (globalThis as typeof globalThis & { React: typeof React }).React = React;
 
 jest.mock('@sentry/nextjs', () => ({ captureException: mockCaptureException }));
+jest.mock('next/headers', () => ({ headers: mockHeaders }));
 jest.mock('@/routers/root-router', () => ({ rootRouter: {} }));
 jest.mock('@trpc/tanstack-react-query', () => ({
   createTRPCOptionsProxy: mockCreateTRPCOptionsProxy,
@@ -179,6 +181,7 @@ describe('OrganizationUsageStatsPage prefetch', () => {
     jest.useFakeTimers({ now: FIXED_NOW });
     capturedLayoutProps = undefined;
     mockGetServerComponentAuth.mockResolvedValue(AUTH);
+    mockHeaders.mockResolvedValue(new Headers());
     mockCreateTRPCContext.mockResolvedValue({ user: { id: 'user-1' } });
     makeOptionsMockMockImplementation();
     mockLayoutAuth = {
@@ -226,11 +229,21 @@ describe('OrganizationUsageStatsPage prefetch', () => {
     expect(mockDashboardOptions).toHaveBeenCalledWith(dashboardInput, QUERY_OPTIONS);
 
     expect(
-      hydratedQueryData(content, ['usageAnalytics', 'getCoverage', { organizationId: ORG_ID }])
+      hydratedQueryData(content, [
+        'usageAnalytics',
+        'getCoverage',
+        { organizationId: ORG_ID },
+        { viewer: 'user-1', reset: 0 },
+      ])
     ).toEqual(COVERAGE_DATA);
-    expect(hydratedQueryData(content, ['usageAnalytics', 'getDashboard', dashboardInput])).toEqual(
-      DASHBOARD_DATA
-    );
+    expect(
+      hydratedQueryData(content, [
+        'usageAnalytics',
+        'getDashboard',
+        dashboardInput,
+        { viewer: 'user-1', reset: 0 },
+      ])
+    ).toEqual(DASHBOARD_DATA);
 
     expect(dashboard?.props).toEqual({
       context: 'organization',
@@ -280,6 +293,7 @@ describe('OrganizationUsageStatsPage prefetch', () => {
         'usageAnalytics',
         'getScopeOrganizations',
         { organizationId: ORG_ID },
+        { viewer: 'user-1', reset: 0 },
       ])
     ).toEqual(SCOPE_DATA);
   });
@@ -366,8 +380,26 @@ describe('OrganizationUsageStatsPage prefetch', () => {
 
     expect(mockCaptureException).toHaveBeenCalledWith(failure);
     expect(
-      hydratedQueryData(content, ['usageAnalytics', 'getCoverage', { organizationId: ORG_ID }])
+      hydratedQueryData(content, [
+        'usageAnalytics',
+        'getCoverage',
+        { organizationId: ORG_ID },
+        { viewer: 'user-1', reset: 0 },
+      ])
     ).toEqual(COVERAGE_DATA);
+  });
+
+  it('skips the prefetch on RSC navigations that re-render the page', async () => {
+    mockHeaders.mockResolvedValue(new Headers({ rsc: '1' }));
+
+    const { content, dashboard } = await renderPage({ scope: 'all-orgs' });
+
+    expect(mockGetServerComponentAuth).not.toHaveBeenCalled();
+    expect(mockCreateTRPCContext).not.toHaveBeenCalled();
+    expect(mockCreateTRPCOptionsProxy).not.toHaveBeenCalled();
+    const boundary = collectElements(content).find(element => element.type === HydrationBoundary);
+    expect((boundary?.props.state as { queries?: unknown[] } | undefined)?.queries).toEqual([]);
+    expect(dashboard).toBeDefined();
   });
 
   it('prefetches URL-selected dashboard state instead of default state', async () => {
@@ -387,6 +419,7 @@ describe('OrganizationUsageStatsPage prefetch', () => {
         'usageAnalytics',
         'getDashboard',
         mockDashboardOptions.mock.calls[0]?.[0],
+        { viewer: 'user-1', reset: 0 },
       ])
     ).toEqual(DASHBOARD_DATA);
   });
@@ -507,6 +540,7 @@ describe('OrganizationUsageStatsPage prefetch', () => {
         'usageAnalytics',
         'getDashboard',
         mockDashboardOptions.mock.calls[0]?.[0],
+        { viewer: 'user-1', reset: 0 },
       ])
     ).toEqual(DASHBOARD_DATA);
   });
@@ -536,7 +570,12 @@ describe('OrganizationUsageStatsPage prefetch', () => {
 
       expect(mockCaptureException).not.toHaveBeenCalled();
       expect(
-        hydratedQueryData(content, ['usageAnalytics', 'getCoverage', { organizationId: ORG_ID }])
+        hydratedQueryData(content, [
+          'usageAnalytics',
+          'getCoverage',
+          { organizationId: ORG_ID },
+          { viewer: 'user-1', reset: 0 },
+        ])
       ).toBeUndefined();
     }
   );
@@ -558,6 +597,7 @@ describe('OrganizationUsageStatsPage prefetch', () => {
           'usageAnalytics',
           'getCoverage',
           { organizationId: 'stale-child' },
+          { viewer: 'user-1', reset: 0 },
         ])
       ).toEqual(COVERAGE_DATA);
     }
@@ -617,7 +657,12 @@ describe('OrganizationUsageStatsPage prefetch', () => {
       )
     ).toBe(true);
     expect(
-      hydratedQueryData(content, ['usageAnalytics', 'getCoverage', { organizationId: ORG_ID }])
+      hydratedQueryData(content, [
+        'usageAnalytics',
+        'getCoverage',
+        { organizationId: ORG_ID },
+        { viewer: 'user-1', reset: 0 },
+      ])
     ).toBeUndefined();
     expect(jest.getTimerCount()).toBe(0);
   });

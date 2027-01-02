@@ -7,7 +7,7 @@ import type {
 } from '@kilocode/auto-routing-contracts';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Pencil, Plus, Workflow } from 'lucide-react';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
@@ -15,6 +15,8 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Skeleton } from '@/components/ui/skeleton';
 import { useTRPC } from '@/lib/trpc/utils';
 import { showErrorToast } from '@/lib/observability/error-toast';
+import { useUtsBrowserStatus } from '@/components/auth/uts-browser-status-context';
+import type { ViewerQueryScope } from '@/lib/auth/viewer-query-cache';
 import { CustomRouterDialog } from './CustomRouterDialog';
 import { PoolBenchmarkButton } from './PoolBenchmarkButton';
 import {
@@ -31,18 +33,40 @@ type Props = {
   readonly?: boolean;
 };
 
-type EditorState = { router: CustomRouterSummary | undefined } | null;
+type EditorState = {
+  router: CustomRouterSummary | undefined;
+  viewerIdentity: string;
+} | null;
 
 export function CustomRoutersCard({ organizationId, readonly = false }: Props) {
   const trpc = useTRPC();
   const queryClient = useQueryClient();
-  const queryKey = customRoutersQueryKey(organizationId);
+  const uts = useUtsBrowserStatus();
+  const viewerId = uts?.viewerUser?.id;
+  const viewerGate =
+    uts === null ||
+    (uts.status === 'authenticated' && uts.viewerRetained !== false && Boolean(viewerId));
+  const viewerScope: ViewerQueryScope | undefined =
+    uts === null ? undefined : { viewer: viewerId ?? null, reset: uts.identityReset ?? 0 };
+  const identityPending = uts !== null && !viewerGate && uts.status !== 'unauthenticated';
+  const viewerIdentity =
+    uts === null ? 'standalone' : `${viewerId ?? ''}:${uts.identityReset ?? 0}`;
+  const baseQueryKey = customRoutersQueryKey(organizationId);
+  const queryKey = customRoutersQueryKey(organizationId, viewerScope);
   const scope: OwnerType = organizationId ? 'org' : 'user';
   const [editor, setEditor] = useState<EditorState>(null);
+
+  useEffect(() => {
+    setEditor(null);
+  }, [viewerGate, viewerIdentity]);
+
+  const activeEditor =
+    editor && viewerGate && editor.viewerIdentity === viewerIdentity ? editor : null;
 
   const query = useQuery({
     queryKey,
     queryFn: () => fetchCustomRouters(organizationId),
+    enabled: viewerGate,
     refetchInterval: current =>
       current.state.data &&
       hasUnsettledEntries(current.state.data.routers.filter(router => router.scope === scope))
@@ -64,7 +88,21 @@ export function CustomRoutersCard({ organizationId, readonly = false }: Props) {
   });
 
   const routers = (query.data?.routers ?? []).filter(router => router.scope === scope);
-  const canCreate = !readonly && query.data?.canCreate !== false;
+  const canCreate = viewerGate && !readonly && query.data?.canCreate !== false;
+  const editorDialog = activeEditor ? (
+    <CustomRouterDialog
+      scope={scope}
+      organizationId={organizationId}
+      router={activeEditor.router}
+      onClose={() => setEditor(null)}
+      onSaved={saved => {
+        setEditor(null);
+        toast.success(activeEditor.router ? `Saved ${saved.name}` : `Created ${saved.name}`);
+        void queryClient.invalidateQueries({ queryKey: baseQueryKey });
+        void queryClient.invalidateQueries({ queryKey: trpc.models.selectorList.pathKey() });
+      }}
+    />
+  ) : null;
 
   const header = (
     <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
@@ -78,12 +116,12 @@ export function CustomRoutersCard({ organizationId, readonly = false }: Props) {
           like any other model.
         </CardDescription>
       </div>
-      {canCreate && query.data ? (
+      {canCreate && query.data && !query.isError ? (
         <Button
           type="button"
           variant="secondary"
           size="sm"
-          onClick={() => setEditor({ router: undefined })}
+          onClick={() => setEditor({ router: undefined, viewerIdentity })}
         >
           <Plus className="size-4" aria-hidden />
           Create router
@@ -92,7 +130,7 @@ export function CustomRoutersCard({ organizationId, readonly = false }: Props) {
     </CardHeader>
   );
 
-  if (query.isLoading) {
+  if (identityPending || query.isLoading) {
     return (
       <Card className="w-full">
         {header}
@@ -104,7 +142,20 @@ export function CustomRoutersCard({ organizationId, readonly = false }: Props) {
     );
   }
 
-  if (query.isError && query.data === undefined) {
+  if (!viewerGate) {
+    return (
+      <Card className="w-full" id={`custom-routers-${scope}`}>
+        {header}
+        <CardContent>
+          <p className="text-muted-foreground text-sm" role="status">
+            Sign in to manage custom routers.
+          </p>
+        </CardContent>
+      </Card>
+    );
+  }
+
+  if (query.isError) {
     return (
       <Card className="w-full">
         {header}
@@ -117,6 +168,7 @@ export function CustomRoutersCard({ organizationId, readonly = false }: Props) {
             Try again
           </Button>
         </CardContent>
+        {editorDialog}
       </Card>
     );
   }
@@ -125,12 +177,6 @@ export function CustomRoutersCard({ organizationId, readonly = false }: Props) {
     <Card className="w-full" id={`custom-routers-${scope}`}>
       {header}
       <CardContent className="space-y-3">
-        {query.isRefetchError ? (
-          <Alert variant="destructive">
-            <AlertTitle>Could not refresh custom routers</AlertTitle>
-            <AlertDescription>{query.error.message}</AlertDescription>
-          </Alert>
-        ) : null}
         {routers.length === 0 ? (
           <div className="bg-muted/30 space-y-3 rounded-md border border-dashed p-4" role="status">
             <p className="text-muted-foreground text-sm">
@@ -160,7 +206,7 @@ export function CustomRoutersCard({ organizationId, readonly = false }: Props) {
                         disabled={
                           deleteMutation.isPending && deleteMutation.variables?.id === router.id
                         }
-                        onClick={() => setEditor({ router })}
+                        onClick={() => setEditor({ router, viewerIdentity })}
                       >
                         <Pencil className="size-4" aria-hidden />
                         Edit
@@ -173,20 +219,7 @@ export function CustomRoutersCard({ organizationId, readonly = false }: Props) {
           </ul>
         )}
       </CardContent>
-      {editor ? (
-        <CustomRouterDialog
-          scope={scope}
-          organizationId={organizationId}
-          router={editor.router}
-          onClose={() => setEditor(null)}
-          onSaved={saved => {
-            setEditor(null);
-            toast.success(editor.router ? `Saved ${saved.name}` : `Created ${saved.name}`);
-            void queryClient.invalidateQueries({ queryKey });
-            void queryClient.invalidateQueries({ queryKey: trpc.models.selectorList.pathKey() });
-          }}
-        />
-      ) : null}
+      {editorDialog}
     </Card>
   );
 }

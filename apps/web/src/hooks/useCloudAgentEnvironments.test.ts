@@ -11,6 +11,10 @@ import { createTRPCOptionsProxy } from '@trpc/tanstack-react-query';
 import type { EnvironmentBuildLogs } from '@cloud-agent-shared/environment-build-status';
 import type { RootRouter } from '@/routers/root-router';
 import { TRPCProvider } from '@/lib/trpc/utils';
+import {
+  UtsBrowserStatusContext,
+  type UtsBrowserStatus,
+} from '@/components/auth/uts-browser-status-context';
 import { useEnvironmentBuildLogs, useEnvironmentBuildMutations } from './useCloudAgentEnvironments';
 
 const requireFromHere = createRequire(__filename);
@@ -115,7 +119,7 @@ describe('useEnvironmentBuildLogs', () => {
     return interval as number | false | undefined;
   }
 
-  function renderHook(trpcClient: TRPCClient<RootRouter>, live = false) {
+  function renderHook(trpcClient: TRPCClient<RootRouter>, live = false, status?: UtsBrowserStatus) {
     let latest: ReturnType<typeof useEnvironmentBuildLogs> | undefined;
     function Probe({ live: currentLive = live }: { live?: boolean }) {
       latest = useEnvironmentBuildLogs(ENVIRONMENT_ID, BUILD_ID, {
@@ -124,6 +128,11 @@ describe('useEnvironmentBuildLogs', () => {
       });
       return null;
     }
+    const probe = createElement(Probe);
+    const content =
+      status === undefined
+        ? probe
+        : createElement(UtsBrowserStatusContext.Provider, { value: status }, probe);
     const container = dom.document.getElementById('root');
     if (!container) throw new Error('Missing build logs test root');
     root = createRoot(container);
@@ -132,7 +141,7 @@ describe('useEnvironmentBuildLogs', () => {
         createElement(
           QueryClientProvider,
           { client: queryClient },
-          createElement(TRPCProvider, { trpcClient, queryClient, children: createElement(Probe) })
+          createElement(TRPCProvider, { trpcClient, queryClient, children: content })
         )
       );
     });
@@ -156,6 +165,20 @@ describe('useEnvironmentBuildLogs', () => {
       });
     };
     return { getResult, setLive };
+  }
+
+  function activeStatus(id: string, reset: number): UtsBrowserStatus {
+    return {
+      status: 'authenticated',
+      family: 'uts',
+      isNewUser: false,
+      viewerAttempt: null,
+      checkSettled: true,
+      seedRetired: true,
+      viewerRetained: true,
+      identityReset: reset,
+      viewerUser: { id } as UtsBrowserStatus['viewerUser'],
+    };
   }
 
   it('fetches cursorless first and merges cursor pages into the latest 500 lines', async () => {
@@ -277,6 +300,66 @@ describe('useEnvironmentBuildLogs', () => {
       lines: runningPage.lines,
     });
     expect(getRefetchInterval(queryKey)).toBe(false);
+  });
+
+  it('ignores cached build logs from another viewer and scopes its query key', async () => {
+    const previousPage = logsResponse({
+      lines: logLines(1, 2),
+      nextCursor: 2,
+    });
+    const latestPage = logsResponse({
+      lines: logLines(10, 2),
+      nextCursor: 12,
+      complete: true,
+    });
+    const { trpcClient, calls } = createBuildLogsClient([latestPage]);
+    const trpc = createTRPCOptionsProxy<RootRouter>({ client: trpcClient, queryClient });
+    const baseInput = {
+      organizationId: ORGANIZATION_ID,
+      environmentId: ENVIRONMENT_ID,
+      buildId: BUILD_ID,
+    };
+    const baseKey = trpc.cloudEnvironments.buildLogs.queryKey(baseInput);
+    queryClient.setQueryData([...baseKey, { viewer: 'viewer-1', reset: 0 }], previousPage);
+    queryClient.setQueryData(baseKey, previousPage);
+
+    const { getResult } = renderHook(trpcClient, false, activeStatus('viewer-2', 1));
+    await flush();
+
+    expect(calls).toEqual([baseInput]);
+    expect(getResult().data).toEqual(latestPage);
+    expect(
+      queryClient.getQueryData<EnvironmentBuildLogs>([...baseKey, { viewer: 'viewer-2', reset: 1 }])
+    ).toEqual(latestPage);
+  });
+
+  it('stays disabled until the viewer identity is resolved', async () => {
+    const { trpcClient, calls } = createBuildLogsClient([]);
+    const trpc = createTRPCOptionsProxy<RootRouter>({ client: trpcClient, queryClient });
+    const baseKey = trpc.cloudEnvironments.buildLogs.queryKey({
+      organizationId: ORGANIZATION_ID,
+      environmentId: ENVIRONMENT_ID,
+      buildId: BUILD_ID,
+    });
+    const pending: UtsBrowserStatus = {
+      status: 'loading',
+      family: null,
+      isNewUser: false,
+      viewerAttempt: null,
+      checkSettled: false,
+      seedRetired: false,
+      viewerRetained: true,
+      identityReset: 0,
+    };
+
+    renderHook(trpcClient, false, pending);
+    await flush();
+
+    expect(calls).toEqual([]);
+    const query = queryClient.getQueryCache().find({
+      queryKey: [...baseKey, { viewer: null, reset: 0 }],
+    });
+    expect((query?.options as { enabled?: boolean } | undefined)?.enabled).toBe(false);
   });
 });
 

@@ -1,5 +1,8 @@
 import { createRequire } from 'node:module';
+import React, { act, createElement } from 'react';
+import type { Root } from 'react-dom/client';
 import { QueryClient } from '@tanstack/react-query';
+import { installLinkedom } from '@/tests/setup/installLinkedom';
 import {
   commonFilters,
   EMPTY_FILTERS,
@@ -14,6 +17,12 @@ import type * as HooksModule from './hooks';
 const mockQueryClient = {
   query: jest.fn(),
 };
+let mockUtsStatus: {
+  status: 'authenticated' | 'unauthenticated' | 'loading';
+  viewerRetained?: boolean;
+  identityReset?: number;
+  viewerUser?: { id: string };
+} | null = null;
 const mockUseQuery = jest.fn();
 const mockGetDashboardQueryFn = jest.fn();
 const mockGetDashboardQueryOptions = jest.fn((input: unknown) => ({
@@ -36,6 +45,13 @@ jest.mock('react', () => {
     ...actual,
     useCallback: (callback: unknown) => callback,
     useMemo: (factory: () => unknown) => factory(),
+    useRef: (initial: unknown) => {
+      try {
+        return actual.useRef(initial);
+      } catch {
+        return { current: initial };
+      }
+    },
   };
 });
 
@@ -47,6 +63,10 @@ jest.mock('@tanstack/react-query', () => {
     useQueryClient: () => mockQueryClient,
   };
 });
+
+jest.mock('@/components/auth/uts-browser-status-context', () => ({
+  useUtsBrowserStatus: () => mockUtsStatus,
+}));
 
 jest.mock('@/lib/trpc/utils', () => ({
   useTRPC: () => ({
@@ -185,6 +205,7 @@ describe('useLoadUsageExport', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockQueryClient.query.mockReset();
+    mockUtsStatus = null;
   });
 
   it('requests export rows and resolves deduped unknown users up to the lookup cap', async () => {
@@ -333,6 +354,119 @@ describe('useLoadUsageExport', () => {
     expect(mockResolveOrgUsersQueryOptions).not.toHaveBeenCalled();
     expect(mockQueryClient.query).toHaveBeenCalledTimes(1);
   });
+
+  it('refuses to read export data until an authenticated viewer is resolved', async () => {
+    mockUtsStatus = { status: 'loading', viewerRetained: true, identityReset: 0 };
+    const args = exportArgs();
+
+    await expect(useLoadUsageExport(args)()).rejects.toThrow(
+      'Usage export is unavailable until your account is ready.'
+    );
+    expect(mockQueryClient.query).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      'unauthenticated',
+      { status: 'unauthenticated' as const, viewerRetained: true, identityReset: 0 },
+    ],
+    [
+      'a viewer whose data is not retained',
+      {
+        status: 'authenticated' as const,
+        viewerRetained: false,
+        identityReset: 0,
+        viewerUser: { id: 'viewer-1' },
+      },
+    ],
+    [
+      'an authenticated session with no resolved viewer',
+      { status: 'authenticated' as const, viewerRetained: true, identityReset: 0 },
+    ],
+  ])('refuses export data when %s', async (_label, status) => {
+    mockUtsStatus = status;
+    const args = exportArgs();
+
+    await expect(useLoadUsageExport(args)()).rejects.toThrow(
+      'Usage export is unavailable until your account is ready.'
+    );
+    expect(mockQueryClient.query).not.toHaveBeenCalled();
+  });
+
+  it('refuses the follow-up lookup if the viewer scope closes while rows are loading', async () => {
+    const deferred = Promise.withResolvers<{
+      rows: Array<{ dimensions: { user?: string } }>;
+      users?: Array<{ id: string }>;
+    }>();
+    mockQueryClient.query.mockReturnValueOnce(deferred.promise);
+    mockUtsStatus = {
+      status: 'authenticated',
+      viewerRetained: true,
+      identityReset: 0,
+      viewerUser: { id: 'viewer-1' },
+    };
+    const args = exportArgs();
+    let load: (() => Promise<unknown>) | undefined;
+    function Probe() {
+      load = useLoadUsageExport(args);
+      return null;
+    }
+    const dom = installLinkedom({ globals: { React } });
+    let root: Root | undefined;
+    try {
+      const { createRoot } = await import('react-dom/client');
+      root = createRoot(dom.container);
+      await act(async () => {
+        root?.render(createElement(Probe));
+      });
+      let pending: Promise<unknown> = Promise.resolve();
+      await act(async () => {
+        pending = load?.() ?? Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mockQueryClient.query).toHaveBeenCalledTimes(1);
+
+      mockUtsStatus = { status: 'unauthenticated', viewerRetained: true, identityReset: 0 };
+      await act(async () => {
+        root?.render(createElement(Probe));
+      });
+
+      deferred.resolve({ rows: [{ dimensions: { user: 'u-1' } }], users: [] });
+      await expect(pending).rejects.toThrow(
+        'Usage export is unavailable until your account is ready.'
+      );
+      expect(mockQueryClient.query).toHaveBeenCalledTimes(1);
+      expect(mockResolveOrgUsersQueryOptions).not.toHaveBeenCalled();
+    } finally {
+      if (root) await act(async () => root?.unmount());
+      dom.cleanup();
+    }
+  });
+
+  it('reads export cache under the resolved viewer scope', async () => {
+    mockUtsStatus = {
+      status: 'authenticated',
+      viewerRetained: true,
+      identityReset: 3,
+      viewerUser: { id: 'viewer-1' },
+    };
+    mockQueryClient.query.mockResolvedValueOnce({ rows: [], users: [] });
+    const args = exportArgs();
+
+    await expect(useLoadUsageExport(args)()).resolves.toEqual({ rows: [], users: [] });
+
+    const expectedRowsInput = {
+      ...commonFilters(args),
+      groupBy: args.groupBy,
+      limit: USAGE_TABLE_EXPORT_ROWS,
+    };
+    expect(mockQueryClient.query).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        queryKey: ['getTable', expectedRowsInput, { viewer: 'viewer-1', reset: 3 }],
+      })
+    );
+  });
 });
 
 type PersonalPrefetchArgs = Parameters<typeof personalUsageQueryInputs>[0];
@@ -400,6 +534,7 @@ function lastUseQueryOptions(): {
 describe('usage hook query parity with SSR prefetch', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockUtsStatus = null;
   });
 
   it.each(['personal-only', 'include-orgs'] as const)(
@@ -483,6 +618,7 @@ describe('usage hook query parity with SSR prefetch', () => {
 describe('useUsageDashboard widget error retries', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockUtsStatus = null;
     mockGetDashboardQueryFn.mockReset();
   });
 
@@ -722,6 +858,142 @@ describe('useUsageDashboard widget error retries', () => {
       lastUseQueryOptions().queryFn({ signal: controller.signal })
     ).rejects.toMatchObject({ name: 'AbortError' });
     expect(mockGetDashboardQueryFn).not.toHaveBeenCalled();
+  });
+});
+
+describe('useUsageQueryOptions viewer scope', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockUtsStatus = null;
+    mockUseQuery.mockReturnValue({
+      data: undefined,
+      isLoading: false,
+      isPending: false,
+      status: 'success',
+      fetchStatus: 'idle',
+      isError: false,
+      error: null,
+      isSuccess: true,
+      isInitialLoading: false,
+      isPaused: false,
+    });
+  });
+
+  it('scopes usage keys and gates execution while identity resolves', () => {
+    mockUtsStatus = { status: 'loading', viewerRetained: true, identityReset: 0 };
+    useUsageDashboard({
+      ...personalHookArgs(),
+      includeUserBreakdown: false,
+      metric: 'cost',
+    });
+    expect(lastUseQueryOptions().queryKey.at(-1)).toEqual({ viewer: null, reset: 0 });
+    expect((lastUseQueryOptions() as { enabled?: boolean }).enabled).toBe(false);
+
+    mockUseQuery.mockClear();
+    mockUtsStatus = {
+      status: 'authenticated',
+      viewerRetained: true,
+      identityReset: 4,
+      viewerUser: { id: 'viewer-1' },
+    };
+    useUsageDashboard({
+      ...personalHookArgs(),
+      includeUserBreakdown: false,
+      metric: 'cost',
+    });
+    expect(lastUseQueryOptions().queryKey.at(-1)).toEqual({ viewer: 'viewer-1', reset: 4 });
+    expect((lastUseQueryOptions() as { enabled?: boolean }).enabled).toBe(true);
+
+    for (const status of [
+      { status: 'unauthenticated' as const, viewerRetained: true, identityReset: 0 },
+      {
+        status: 'authenticated' as const,
+        viewerRetained: false,
+        identityReset: 0,
+        viewerUser: { id: 'viewer-1' },
+      },
+    ]) {
+      mockUseQuery.mockClear();
+      mockUtsStatus = status;
+      useUsageDashboard({
+        ...personalHookArgs(),
+        includeUserBreakdown: false,
+        metric: 'cost',
+      });
+      expect(lastUseQueryOptions().queryKey.at(-1)).toEqual({
+        viewer: status.viewerUser?.id ?? null,
+        reset: 0,
+      });
+      expect((lastUseQueryOptions() as { enabled?: boolean }).enabled).toBe(false);
+    }
+  });
+
+  it('reports loading while the viewer gate holds an enabled query idle', () => {
+    mockUtsStatus = { status: 'loading', viewerRetained: true, identityReset: 0 };
+    const result = useUsageDashboard({
+      ...personalHookArgs(),
+      includeUserBreakdown: false,
+      metric: 'cost',
+    });
+
+    expect(result).toMatchObject({
+      isLoading: true,
+      isPending: true,
+      status: 'pending',
+      fetchStatus: 'fetching',
+      isFetching: true,
+      isError: false,
+      error: null,
+      isLoadingError: false,
+      isRefetchError: false,
+      isSuccess: false,
+      isInitialLoading: true,
+      isPaused: false,
+    });
+  });
+
+  it('does not report an explicitly disabled gated query as loading', () => {
+    mockUtsStatus = { status: 'loading', viewerRetained: true, identityReset: 0 };
+    const result = useUsageDashboard({
+      ...personalHookArgs(),
+      includeUserBreakdown: false,
+      metric: 'cost',
+      enabled: false,
+    });
+
+    expect(result.isLoading).toBe(false);
+  });
+
+  it('settles a gated query when the viewer is unauthenticated or cached', () => {
+    mockUtsStatus = { status: 'unauthenticated', viewerRetained: true, identityReset: 0 };
+    expect(
+      useUsageDashboard({
+        ...personalHookArgs(),
+        includeUserBreakdown: false,
+        metric: 'cost',
+      }).isLoading
+    ).toBe(false);
+
+    mockUtsStatus = { status: 'loading', viewerRetained: true, identityReset: 0 };
+    mockUseQuery.mockReturnValue({
+      data: { summary: { requestCount: 1 } },
+      isLoading: false,
+      isPending: false,
+      status: 'success',
+      fetchStatus: 'idle',
+      isError: false,
+      error: null,
+      isSuccess: true,
+      isInitialLoading: false,
+      isPaused: false,
+    });
+    expect(
+      useUsageDashboard({
+        ...personalHookArgs(),
+        includeUserBreakdown: false,
+        metric: 'cost',
+      }).data
+    ).toEqual({ summary: { requestCount: 1 } });
   });
 });
 

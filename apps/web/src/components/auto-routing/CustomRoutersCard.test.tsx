@@ -3,6 +3,10 @@ import { createRequire } from 'node:module';
 import React, { act, createElement } from 'react';
 import type { Root } from 'react-dom/client';
 import type { CustomRouterSummary } from '@kilocode/auto-routing-contracts';
+import {
+  UtsBrowserStatusContext,
+  type UtsBrowserStatus,
+} from '@/components/auth/uts-browser-status-context';
 
 // Jest compiles JSX with the classic runtime, so component modules loaded after this point need
 // a global React binding even though Next.js compiles them with the automatic runtime.
@@ -24,7 +28,18 @@ const mockInvalidatedQueryKeys: unknown[] = [];
 const mockMutationState: {
   onSuccess?: (result: unknown, router: CustomRouterSummary) => void;
 } = {};
-const mockDialogState: { onSaved?: (router: CustomRouterSummary) => void } = {};
+const mockDialogState: {
+  onSaved?: (router: CustomRouterSummary) => void;
+  onClose?: () => void;
+  renders: number;
+} = { renders: 0 };
+const mockQueryOverride: {
+  data?: { routers: CustomRouterSummary[]; canCreate: boolean };
+  isLoading?: boolean;
+  isError?: boolean;
+  isRefetchError?: boolean;
+  error?: Error | null;
+} = {};
 
 jest.mock('sonner', () => ({
   toast: { success: jest.fn(), error: jest.fn() },
@@ -45,6 +60,7 @@ jest.mock('@tanstack/react-query', () => ({
       isRefetchError: false,
       error: null,
       refetch: async () => undefined,
+      ...mockQueryOverride,
     };
   },
   useMutation: (options: {
@@ -105,9 +121,14 @@ jest.mock('./PoolBenchmarkWarnings', () => ({
 }));
 
 jest.mock('./CustomRouterDialog', () => ({
-  CustomRouterDialog: (props: { onSaved?: (router: CustomRouterSummary) => void }) => {
+  CustomRouterDialog: (props: {
+    onSaved?: (router: CustomRouterSummary) => void;
+    onClose?: () => void;
+  }) => {
     mockDialogState.onSaved = props.onSaved;
-    return null;
+    mockDialogState.onClose = props.onClose;
+    mockDialogState.renders += 1;
+    return createElement('div', { 'data-testid': 'custom-router-dialog' }, 'open');
   },
 }));
 
@@ -445,6 +466,290 @@ describe('CustomRoutersCard paused benchmark status', () => {
       expect(intervalFor([otherScope])).toBe(false);
       expect(intervalFor([paused])).toBe(false);
       expect(intervalFor([empty])).toBe(false);
+    } finally {
+      if (root) act(() => root?.unmount());
+      dom.cleanup();
+    }
+  });
+
+  it('replaces cached routers with the error card when a refetch fails', async () => {
+    mockListState.routers = [routerWith()];
+    mockQueryOverride.data = { routers: [routerWith()], canCreate: true };
+    mockQueryOverride.isError = true;
+    mockQueryOverride.isRefetchError = true;
+    mockQueryOverride.error = new Error('refresh failed');
+    const dom = installDom();
+    let root: Root | undefined;
+    try {
+      const [{ createRoot }, card] = await Promise.all([
+        import('react-dom/client'),
+        import('./CustomRoutersCard'),
+      ]);
+
+      root = createRoot(dom.container);
+      await act(async () => {
+        root?.render(createElement(card.CustomRoutersCard, {}));
+        await Promise.resolve();
+      });
+
+      expect(dom.container.textContent).toContain('Could not load custom routers');
+      expect(dom.container.textContent).toContain('refresh failed');
+      expect(dom.container.textContent).not.toContain('My Router');
+    } finally {
+      for (const key of Object.keys(mockQueryOverride) as Array<keyof typeof mockQueryOverride>) {
+        delete mockQueryOverride[key];
+      }
+      if (root) act(() => root?.unmount());
+      dom.cleanup();
+    }
+  });
+
+  it('keeps an open editor mounted and hides Create when a refetch error arrives', async () => {
+    mockListState.routers = [routerWith()];
+    mockDialogState.renders = 0;
+    const dom = installDom();
+    let root: Root | undefined;
+    try {
+      const [{ createRoot }, card] = await Promise.all([
+        import('react-dom/client'),
+        import('./CustomRoutersCard'),
+      ]);
+
+      root = createRoot(dom.container);
+      await act(async () => {
+        root?.render(createElement(card.CustomRoutersCard, {}));
+        await Promise.resolve();
+      });
+
+      const createButton = Array.from(dom.container.querySelectorAll('button')).find(button =>
+        button.textContent?.includes('Create router')
+      );
+      expect(createButton).toBeDefined();
+      await act(async () => {
+        createButton?.dispatchEvent(new dom.window.Event('click', { bubbles: true }));
+        await Promise.resolve();
+      });
+      expect(dom.container.querySelector('[data-testid="custom-router-dialog"]')).not.toBeNull();
+
+      mockQueryOverride.data = { routers: [routerWith()], canCreate: true };
+      mockQueryOverride.isError = true;
+      mockQueryOverride.isRefetchError = true;
+      mockQueryOverride.error = new Error('refresh failed');
+      await act(async () => {
+        root?.render(createElement(card.CustomRoutersCard, {}));
+        await Promise.resolve();
+      });
+
+      expect(dom.container.textContent).toContain('Could not load custom routers');
+      expect(dom.container.querySelector('[data-testid="custom-router-dialog"]')).not.toBeNull();
+      expect(
+        Array.from(dom.container.querySelectorAll('button')).some(button =>
+          button.textContent?.includes('Create router')
+        )
+      ).toBe(false);
+    } finally {
+      for (const key of Object.keys(mockQueryOverride) as Array<keyof typeof mockQueryOverride>) {
+        delete mockQueryOverride[key];
+      }
+      if (root) act(() => root?.unmount());
+      dom.cleanup();
+    }
+  });
+
+  it('scopes the router list to the viewer and waits for identity inside the provider', async () => {
+    mockListState.routers = [routerWith()];
+    mockQueries.length = 0;
+    const dom = installDom();
+    let root: Root | undefined;
+    const pendingStatus: UtsBrowserStatus = {
+      status: 'loading',
+      family: null,
+      isNewUser: false,
+      viewerAttempt: null,
+      checkSettled: false,
+      seedRetired: false,
+      viewerRetained: true,
+      identityReset: 0,
+    };
+    const activeStatus: UtsBrowserStatus = {
+      ...pendingStatus,
+      status: 'authenticated',
+      checkSettled: true,
+      seedRetired: true,
+      identityReset: 2,
+      viewerUser: { id: 'viewer-1' } as UtsBrowserStatus['viewerUser'],
+    };
+    try {
+      const [{ createRoot }, card] = await Promise.all([
+        import('react-dom/client'),
+        import('./CustomRoutersCard'),
+      ]);
+
+      root = createRoot(dom.container);
+      await act(async () => {
+        root?.render(
+          createElement(
+            UtsBrowserStatusContext.Provider,
+            { value: pendingStatus },
+            createElement(card.CustomRoutersCard, {})
+          )
+        );
+        await Promise.resolve();
+      });
+      expect(mockQueries[0]?.queryKey).toEqual([
+        'auto-routing-custom-routers',
+        'personal',
+        { viewer: null, reset: 0 },
+      ]);
+      expect((mockQueries[0] as { enabled?: boolean } | undefined)?.enabled).toBe(false);
+      expect(dom.container.querySelector('[aria-busy="true"]')).not.toBeNull();
+      expect(dom.container.textContent).not.toContain('My Router');
+
+      await act(async () => {
+        root?.render(
+          createElement(
+            UtsBrowserStatusContext.Provider,
+            { value: activeStatus },
+            createElement(card.CustomRoutersCard, {})
+          )
+        );
+        await Promise.resolve();
+      });
+      expect(mockQueries.at(-1)?.queryKey).toEqual([
+        'auto-routing-custom-routers',
+        'personal',
+        { viewer: 'viewer-1', reset: 2 },
+      ]);
+      expect((mockQueries.at(-1) as { enabled?: boolean } | undefined)?.enabled).toBe(true);
+      expect(dom.container.textContent).toContain('My Router');
+    } finally {
+      if (root) act(() => root?.unmount());
+      dom.cleanup();
+    }
+  });
+
+  it('keeps the editor open for the same viewer and clears it when the viewer changes', async () => {
+    mockListState.routers = [routerWith()];
+    mockDialogState.onSaved = undefined;
+    mockDialogState.onClose = undefined;
+    mockDialogState.renders = 0;
+    const dom = installDom();
+    let root: Root | undefined;
+    const baseStatus: UtsBrowserStatus = {
+      status: 'authenticated',
+      family: 'uts',
+      isNewUser: false,
+      viewerAttempt: null,
+      checkSettled: true,
+      seedRetired: true,
+      viewerRetained: true,
+      identityReset: 2,
+      viewerUser: { id: 'viewer-1' } as UtsBrowserStatus['viewerUser'],
+    };
+    const viewerTwoStatus: UtsBrowserStatus = {
+      ...baseStatus,
+      identityReset: 0,
+      viewerUser: { id: 'viewer-2' } as UtsBrowserStatus['viewerUser'],
+    };
+    const unauthenticatedStatus: UtsBrowserStatus = {
+      ...baseStatus,
+      status: 'unauthenticated',
+      viewerUser: undefined,
+    };
+    try {
+      const [{ createRoot }, card] = await Promise.all([
+        import('react-dom/client'),
+        import('./CustomRoutersCard'),
+      ]);
+      const renderCard = async (status: UtsBrowserStatus) => {
+        await act(async () => {
+          root?.render(
+            createElement(
+              UtsBrowserStatusContext.Provider,
+              { value: status },
+              createElement(card.CustomRoutersCard, {})
+            )
+          );
+          await Promise.resolve();
+        });
+      };
+      root = createRoot(dom.container);
+      await renderCard(baseStatus);
+
+      const createButton = Array.from(dom.container.querySelectorAll('button')).find(button =>
+        button.textContent?.includes('Create router')
+      );
+      expect(createButton).toBeDefined();
+      await act(async () => {
+        createButton?.dispatchEvent(new dom.window.Event('click', { bubbles: true }));
+        await Promise.resolve();
+      });
+      expect(dom.container.querySelector('[data-testid="custom-router-dialog"]')).not.toBeNull();
+
+      await renderCard(baseStatus);
+      expect(dom.container.querySelector('[data-testid="custom-router-dialog"]')).not.toBeNull();
+
+      await renderCard(viewerTwoStatus);
+      expect(dom.container.querySelector('[data-testid="custom-router-dialog"]')).toBeNull();
+
+      await renderCard(baseStatus);
+      expect(dom.container.querySelector('[data-testid="custom-router-dialog"]')).toBeNull();
+
+      const reopenedButton = Array.from(dom.container.querySelectorAll('button')).find(button =>
+        button.textContent?.includes('Create router')
+      );
+      expect(reopenedButton).toBeDefined();
+      await act(async () => {
+        reopenedButton?.dispatchEvent(new dom.window.Event('click', { bubbles: true }));
+        await Promise.resolve();
+      });
+      expect(dom.container.querySelector('[data-testid="custom-router-dialog"]')).not.toBeNull();
+
+      await renderCard(unauthenticatedStatus);
+      expect(dom.container.querySelector('[data-testid="custom-router-dialog"]')).toBeNull();
+      await renderCard(baseStatus);
+      expect(dom.container.querySelector('[data-testid="custom-router-dialog"]')).toBeNull();
+    } finally {
+      if (root) act(() => root?.unmount());
+      dom.cleanup();
+    }
+  });
+
+  it('withholds interactive router controls when unauthenticated inside the provider', async () => {
+    mockListState.routers = [routerWith()];
+    const dom = installDom();
+    let root: Root | undefined;
+    const unauthenticatedStatus: UtsBrowserStatus = {
+      status: 'unauthenticated',
+      family: null,
+      isNewUser: false,
+      viewerAttempt: null,
+      checkSettled: true,
+      seedRetired: true,
+      viewerRetained: false,
+      identityReset: 0,
+    };
+    try {
+      const [{ createRoot }, card] = await Promise.all([
+        import('react-dom/client'),
+        import('./CustomRoutersCard'),
+      ]);
+      root = createRoot(dom.container);
+      await act(async () => {
+        root?.render(
+          createElement(
+            UtsBrowserStatusContext.Provider,
+            { value: unauthenticatedStatus },
+            createElement(card.CustomRoutersCard, {})
+          )
+        );
+        await Promise.resolve();
+      });
+
+      expect(dom.container.textContent).toContain('Sign in to manage custom routers.');
+      expect(dom.container.textContent).not.toContain('Create router');
+      expect(dom.container.textContent).not.toContain('No custom routers yet');
+      expect(dom.container.textContent).not.toContain('My Router');
     } finally {
       if (root) act(() => root?.unmount());
       dom.cleanup();

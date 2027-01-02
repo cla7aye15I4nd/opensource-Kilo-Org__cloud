@@ -1,7 +1,9 @@
-import { useCallback, useMemo } from 'react';
+import { useCallback, useMemo, useRef } from 'react';
 import { skipToken, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTRPC } from '@/lib/trpc/utils';
 import { getQueryErrorCode, NON_RETRYABLE_QUERY_ERROR_CODES } from '@/lib/trpc/query-error';
+import { useUtsBrowserStatus } from '@/components/auth/uts-browser-status-context';
+import { scopeViewerQueryKey } from '@/lib/auth/viewer-query-cache';
 import {
   DEFAULT_BREAKDOWN_LIMIT,
   DEFAULT_TABLE_LIMIT,
@@ -33,6 +35,118 @@ export const USAGE_STALE_TIME_MS = 5 * 60 * 1000;
 export const USAGE_QUERY_TRPC_OPTIONS = {
   trpc: { context: { skipBatch: true } },
 };
+
+type UsageQueryOptionsShape = {
+  queryKey: readonly unknown[];
+  enabled?: unknown;
+};
+
+type UsageQueryGateState = {
+  pending: boolean;
+  requested: boolean;
+};
+
+const usageQueryGateStates = new WeakMap<object, UsageQueryGateState>();
+
+const usageQueryGateLoadingValues = new Map<string | symbol, unknown>([
+  ['isLoading', true],
+  ['isFetching', true],
+  ['fetchStatus', 'fetching'],
+  ['status', 'pending'],
+  ['isPending', true],
+  ['isError', false],
+  ['error', null],
+  ['isLoadingError', false],
+  ['isRefetchError', false],
+  ['isSuccess', false],
+  ['isInitialLoading', true],
+  ['isPaused', false],
+]);
+
+/**
+ * Keys usage analytics queries by the resolved viewer identity inside UtsSessionProvider and
+ * disables fetching until an authenticated viewer is available. Outside the provider, the query
+ * options are returned unchanged so existing standalone callers keep their key and enabled state.
+ */
+export function useUsageQueryOptions<T extends UsageQueryOptionsShape>(options: T): T {
+  const uts = useUtsBrowserStatus();
+  if (uts === null) return options;
+  const viewer = uts.viewerUser?.id;
+  const gate = uts.status === 'authenticated' && uts.viewerRetained !== false && Boolean(viewer);
+  const requested = options.enabled === undefined ? true : Boolean(options.enabled);
+  const gated = {
+    ...options,
+    queryKey: scopeViewerQueryKey(options.queryKey, {
+      viewer: viewer ?? null,
+      reset: uts.identityReset ?? 0,
+    }),
+    enabled: requested && gate,
+  } as T;
+  usageQueryGateStates.set(gated, {
+    pending: !gate && uts.status !== 'unauthenticated',
+    requested,
+  });
+  return gated;
+}
+
+/**
+ * While the viewer gate holds an otherwise enabled usage query idle during a pending identity
+ * resolution, report loading instead of letting consumers treat the idle query as settled.
+ */
+export function useUsageQueryGateLoading<T extends { isLoading: boolean; data?: unknown }>(
+  result: T,
+  options: UsageQueryOptionsShape
+): T {
+  const state = usageQueryGateStates.get(options);
+  const loading = state?.pending === true && result.data === undefined && state.requested;
+  const latest = useRef({ result, loading });
+  latest.current.result = result;
+  latest.current.loading = loading;
+  const proxyRef = useRef<{ signature: string; proxy: T } | null>(null);
+  if (!loading) return result;
+  const signature = JSON.stringify(options.queryKey);
+  if (proxyRef.current?.signature !== signature) {
+    proxyRef.current = {
+      signature,
+      proxy: new Proxy({} as T, {
+        get(_target, property) {
+          const current = latest.current;
+          if (current.loading && usageQueryGateLoadingValues.has(property)) {
+            return usageQueryGateLoadingValues.get(property);
+          }
+          return Reflect.get(current.result, property);
+        },
+        has(_target, property) {
+          const current = latest.current;
+          if (current.loading && usageQueryGateLoadingValues.has(property)) return true;
+          return Reflect.has(current.result, property);
+        },
+        ownKeys() {
+          const current = latest.current;
+          const keys = new Set(Reflect.ownKeys(current.result));
+          if (current.loading) {
+            for (const key of usageQueryGateLoadingValues.keys()) keys.add(key);
+          }
+          return Array.from(keys);
+        },
+        getOwnPropertyDescriptor(_target, property) {
+          const current = latest.current;
+          if (current.loading && usageQueryGateLoadingValues.has(property)) {
+            return {
+              configurable: true,
+              enumerable: true,
+              writable: true,
+              value: usageQueryGateLoadingValues.get(property),
+            };
+          }
+          const descriptor = Reflect.getOwnPropertyDescriptor(current.result, property);
+          return descriptor === undefined ? undefined : { ...descriptor, configurable: true };
+        },
+      }),
+    };
+  }
+  return proxyRef.current.proxy;
+}
 
 type UsageQueryErrorData = {
   data?: { code?: string; httpStatus?: number; stepUp?: unknown };
@@ -135,7 +249,7 @@ export function useUsageCoverage(scope: {
   const trpc = useTRPC();
   const organizationIds =
     scope.organizationIds && scope.organizationIds.length > 0 ? scope.organizationIds : undefined;
-  return useQuery({
+  const queryOptions = useUsageQueryOptions({
     ...trpc.usageAnalytics.getCoverage.queryOptions(
       organizationIds
         ? { organizationIds }
@@ -148,14 +262,20 @@ export function useUsageCoverage(scope: {
     retry: shouldRetryUsageQuery,
     // The coverage start only moves as the backfill grows, and its end is the current hour.
     staleTime: USAGE_STALE_TIME_MS,
-    select: (data): UsageCoverageState => ({
-      coverage:
-        data.startDate && data.endDate
-          ? { startDate: data.startDate, endDate: data.endDate }
-          : null,
-      historyIncomplete: data.historyIncomplete,
-    }),
   });
+  return useUsageQueryGateLoading(
+    useQuery({
+      ...queryOptions,
+      select: (data): UsageCoverageState => ({
+        coverage:
+          data.startDate && data.endDate
+            ? { startDate: data.startDate, endDate: data.endDate }
+            : null,
+        historyIncomplete: data.historyIncomplete,
+      }),
+    }),
+    queryOptions
+  );
 }
 
 /**
@@ -179,12 +299,13 @@ type CommonArgs = UsageQueryCommonArgs;
 
 export function useUsageSummary(args: CommonArgs & { enabled?: boolean }) {
   const trpc = useTRPC();
-  return useQuery({
+  const queryOptions = useUsageQueryOptions({
     ...trpc.usageAnalytics.getSummary.queryOptions(commonFilters(args), USAGE_QUERY_TRPC_OPTIONS),
     enabled: args.enabled ?? true,
     retry: shouldRetryUsageQuery,
     staleTime: USAGE_STALE_TIME_MS,
   });
+  return useUsageQueryGateLoading(useQuery(queryOptions), queryOptions);
 }
 
 export function useUsageTimeseries(
@@ -200,7 +321,7 @@ export function useUsageTimeseries(
   }
 ) {
   const trpc = useTRPC();
-  return useQuery({
+  const queryOptions = useUsageQueryOptions({
     ...trpc.usageAnalytics.getTimeseries.queryOptions(
       {
         ...commonFilters(args),
@@ -214,6 +335,7 @@ export function useUsageTimeseries(
     retry: shouldRetryUsageQuery,
     staleTime: USAGE_STALE_TIME_MS,
   });
+  return useUsageQueryGateLoading(useQuery(queryOptions), queryOptions);
 }
 
 export function useUsageBreakdown(
@@ -225,7 +347,7 @@ export function useUsageBreakdown(
   }
 ) {
   const trpc = useTRPC();
-  return useQuery({
+  const queryOptions = useUsageQueryOptions({
     ...trpc.usageAnalytics.getBreakdown.queryOptions(
       {
         ...commonFilters(args),
@@ -239,6 +361,7 @@ export function useUsageBreakdown(
     retry: shouldRetryUsageQuery,
     staleTime: USAGE_STALE_TIME_MS,
   });
+  return useUsageQueryGateLoading(useQuery(queryOptions), queryOptions);
 }
 
 export function useSubOrganizationUsage(args: {
@@ -248,7 +371,7 @@ export function useSubOrganizationUsage(args: {
   enabled?: boolean;
 }) {
   const trpc = useTRPC();
-  return useQuery({
+  const queryOptions = useUsageQueryOptions({
     ...trpc.organizations.subOrganizations.usage.queryOptions(
       {
         organizationId: args.organizationId,
@@ -262,6 +385,7 @@ export function useSubOrganizationUsage(args: {
     retry: shouldRetryUsageQuery,
     staleTime: USAGE_STALE_TIME_MS,
   });
+  return useUsageQueryGateLoading(useQuery(queryOptions), queryOptions);
 }
 
 export function useUsageTable(
@@ -277,7 +401,7 @@ export function useUsageTable(
   }
 ) {
   const trpc = useTRPC();
-  return useQuery({
+  const queryOptions = useUsageQueryOptions({
     ...trpc.usageAnalytics.getTable.queryOptions(
       {
         ...commonFilters(args),
@@ -291,6 +415,7 @@ export function useUsageTable(
     retry: shouldRetryUsageQuery,
     staleTime: USAGE_STALE_TIME_MS,
   });
+  return useUsageQueryGateLoading(useQuery(queryOptions), queryOptions);
 }
 
 /**
@@ -306,15 +431,58 @@ export function useLoadUsageExport(
 ) {
   const trpc = useTRPC();
   const queryClient = useQueryClient();
+  const uts = useUtsBrowserStatus();
+  const inProvider = uts !== null;
+  const viewerId = uts?.viewerUser?.id;
+  const viewerReset = uts?.identityReset ?? 0;
+  const viewerReady =
+    uts === null ||
+    (uts.status === 'authenticated' && uts.viewerRetained !== false && Boolean(viewerId));
+  const viewerStateRef = useRef({
+    inProvider,
+    viewerId,
+    viewerReset,
+    viewerReady,
+  });
+  viewerStateRef.current = { inProvider, viewerId, viewerReset, viewerReady };
   return useCallback(async () => {
+    const initial = viewerStateRef.current;
+    if (!initial.viewerReady) {
+      throw new Error('Usage export is unavailable until your account is ready.');
+    }
+    const initialScope = {
+      viewer: initial.viewerId ?? null,
+      reset: initial.viewerReset,
+    };
+    const sameViewerScope = () => {
+      const current = viewerStateRef.current;
+      return (
+        current.viewerReady &&
+        current.inProvider === initial.inProvider &&
+        current.viewerId === initial.viewerId &&
+        current.viewerReset === initial.viewerReset
+      );
+    };
+    const withViewerScope = <T extends { queryKey: readonly unknown[] }>(options: T): T =>
+      initial.inProvider
+        ? ({
+            ...options,
+            queryKey: scopeViewerQueryKey(options.queryKey, initialScope),
+          } as T)
+        : options;
     const { rows, users: tableUsers } = await queryClient.query({
-      ...trpc.usageAnalytics.getTable.queryOptions(
-        { ...commonFilters(args), groupBy: args.groupBy, limit: USAGE_TABLE_EXPORT_ROWS },
-        USAGE_QUERY_TRPC_OPTIONS
+      ...withViewerScope(
+        trpc.usageAnalytics.getTable.queryOptions(
+          { ...commonFilters(args), groupBy: args.groupBy, limit: USAGE_TABLE_EXPORT_ROWS },
+          USAGE_QUERY_TRPC_OPTIONS
+        )
       ),
       retry: shouldRetryUsageQuery,
       staleTime: USAGE_STALE_TIME_MS,
     });
+    if (!sameViewerScope()) {
+      throw new Error('Usage export is unavailable until your account is ready.');
+    }
     const inlineUsers = tableUsers ?? [];
     const inlineUserIds = new Set(inlineUsers.map(user => user.id));
     const userIds = [...new Set(rows.flatMap(row => row.dimensions.user || []))]
@@ -324,13 +492,18 @@ export function useLoadUsageExport(
       return { rows, users: inlineUsers };
     }
     const { users } = await queryClient.query({
-      ...trpc.usageAnalytics.resolveOrgUsers.queryOptions(
-        { organizationIds: args.userOrganizationIds, userIds },
-        USAGE_QUERY_TRPC_OPTIONS
+      ...withViewerScope(
+        trpc.usageAnalytics.resolveOrgUsers.queryOptions(
+          { organizationIds: args.userOrganizationIds, userIds },
+          USAGE_QUERY_TRPC_OPTIONS
+        )
       ),
       retry: shouldRetryUsageQuery,
       staleTime: USAGE_STALE_TIME_MS,
     });
+    if (!sameViewerScope()) {
+      throw new Error('Usage export is unavailable until your account is ready.');
+    }
     return { rows, users: [...inlineUsers, ...users] };
   }, [trpc, queryClient, args]);
 }
@@ -419,57 +592,63 @@ export function useUsageDashboard(
     USAGE_QUERY_TRPC_OPTIONS
   );
   const fetchDashboard = queryOptions.queryFn;
-  return useQuery({
+  const scopedOptions = useUsageQueryOptions({
     ...queryOptions,
-    // Per-widget failures arrive inside a successful dashboard response, so
-    // handle transport and widget retries in one bounded budget here instead
-    // of letting React Query start a fresh budget after a transport failure.
-    queryFn: async context => {
-      if (typeof fetchDashboard !== 'function') {
-        throw new Error('Dashboard query function is unavailable');
-      }
-      const { signal } = context;
-      if (signal?.aborted) {
-        throw usageDashboardAbortError(signal);
-      }
-      let data: DashboardOutput | undefined;
-      let failureCount = 0;
-      for (;;) {
-        let current: DashboardOutput | undefined;
-        let pendingError: unknown;
-        try {
-          current = await fetchDashboard(context);
-          data = current;
-        } catch (error) {
-          if (signal?.aborted) throw error;
-          pendingError = error;
+    enabled: args.enabled ?? true,
+  });
+  return useUsageQueryGateLoading(
+    useQuery({
+      ...scopedOptions,
+      // Per-widget failures arrive inside a successful dashboard response, so
+      // handle transport and widget retries in one bounded budget here instead
+      // of letting React Query start a fresh budget after a transport failure.
+      queryFn: async context => {
+        if (typeof fetchDashboard !== 'function') {
+          throw new Error('Dashboard query function is unavailable');
         }
-        if (current !== undefined) {
-          const retryableError = firstRetryableDashboardWidgetError(current.errors);
-          if (!retryableError) return current;
-          pendingError = { data: { code: retryableError.code } };
-        }
-        // Initial transport failures, retry transport failures, and widget
-        // failures all share one bounded attempt budget. Non-retryable failures
-        // fail fast; only an exhausted budget falls back to the last partial
-        // dashboard.
-        if (!shouldRetryUsageQuery(0, pendingError)) throw pendingError;
-        if (!shouldRetryUsageQuery(failureCount, pendingError)) {
-          if (data === undefined) throw pendingError;
-          return data;
-        }
-        await waitForUsageDashboardRetry(usageDashboardWidgetRetryDelayMs(failureCount), signal);
+        const { signal } = context;
         if (signal?.aborted) {
           throw usageDashboardAbortError(signal);
         }
-        failureCount += 1;
-      }
-    },
-    enabled: args.enabled ?? true,
-    retry: false,
-    staleTime: query =>
-      hasRetryableUsageDashboardWidgetError(query.state.data) ? 0 : USAGE_STALE_TIME_MS,
-  });
+        let data: DashboardOutput | undefined;
+        let failureCount = 0;
+        for (;;) {
+          let current: DashboardOutput | undefined;
+          let pendingError: unknown;
+          try {
+            current = await fetchDashboard(context);
+            data = current;
+          } catch (error) {
+            if (signal?.aborted) throw error;
+            pendingError = error;
+          }
+          if (current !== undefined) {
+            const retryableError = firstRetryableDashboardWidgetError(current.errors);
+            if (!retryableError) return current;
+            pendingError = { data: { code: retryableError.code } };
+          }
+          // Initial transport failures, retry transport failures, and widget
+          // failures all share one bounded attempt budget. Non-retryable failures
+          // fail fast; only an exhausted budget falls back to the last partial
+          // dashboard.
+          if (!shouldRetryUsageQuery(0, pendingError)) throw pendingError;
+          if (!shouldRetryUsageQuery(failureCount, pendingError)) {
+            if (data === undefined) throw pendingError;
+            return data;
+          }
+          await waitForUsageDashboardRetry(usageDashboardWidgetRetryDelayMs(failureCount), signal);
+          if (signal?.aborted) {
+            throw usageDashboardAbortError(signal);
+          }
+          failureCount += 1;
+        }
+      },
+      retry: false,
+      staleTime: query =>
+        hasRetryableUsageDashboardWidgetError(query.state.data) ? 0 : USAGE_STALE_TIME_MS,
+    }),
+    scopedOptions
+  );
 }
 
 export function useBenchmarkCharges(args: CommonArgs & { enabled?: boolean }) {
@@ -477,7 +656,7 @@ export function useBenchmarkCharges(args: CommonArgs & { enabled?: boolean }) {
   // Every sidebar filter applies, including the project filter. A project
   // filter that names a real workspace therefore leaves this view empty
   // instead of showing pools that the filter excluded.
-  return useQuery({
+  const queryOptions = useUsageQueryOptions({
     ...trpc.usageAnalytics.getBenchmarkCharges.queryOptions(
       commonFilters(args),
       USAGE_QUERY_TRPC_OPTIONS
@@ -486,6 +665,7 @@ export function useBenchmarkCharges(args: CommonArgs & { enabled?: boolean }) {
     retry: shouldRetryUsageQuery,
     staleTime: USAGE_STALE_TIME_MS,
   });
+  return useUsageQueryGateLoading(useQuery(queryOptions), queryOptions);
 }
 
 export function useResolveOrgUsers(
@@ -514,10 +694,11 @@ export function useResolveOrgUsers(
         ? { organizationIds: dedupedOrgIds }
         : { organizationIds: dedupedOrgIds, userIds: dedupedIds }
       : skipToken;
-  return useQuery({
+  const queryOptions = useUsageQueryOptions({
     ...trpc.usageAnalytics.resolveOrgUsers.queryOptions(input, USAGE_QUERY_TRPC_OPTIONS),
     enabled,
     retry: shouldRetryUsageQuery,
     staleTime: USAGE_STALE_TIME_MS,
   });
+  return useUsageQueryGateLoading(useQuery(queryOptions), queryOptions);
 }

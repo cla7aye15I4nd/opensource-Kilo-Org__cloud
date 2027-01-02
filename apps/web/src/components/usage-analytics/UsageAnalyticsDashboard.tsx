@@ -72,6 +72,8 @@ import {
   useResolveOrgUsers,
   useUsageDashboard,
   useLoadUsageExport,
+  useUsageQueryGateLoading,
+  useUsageQueryOptions,
   shouldRetryUsageQuery,
   type UsageCoverage,
   type ViewAs,
@@ -321,13 +323,17 @@ export function UsageAnalyticsDashboard(props: UsageAnalyticsDashboardProps) {
 
   // Parent/child hierarchy for the org-context Scope selector. Only fetched for
   // owners/billing_managers; members never see the expanded scope list.
-  const scopeOrgsQuery = useQuery({
+  const scopeOrgsQueryOptions = useUsageQueryOptions({
     ...trpc.usageAnalytics.getScopeOrganizations.queryOptions(
       adminOrg ? { organizationId: adminOrg.organizationId } : skipToken,
       { trpc: { context: { skipBatch: true } } }
     ),
     retry: shouldRetryUsageQuery,
   });
+  const scopeOrgsQuery = useUsageQueryGateLoading(
+    useQuery(scopeOrgsQueryOptions),
+    scopeOrgsQueryOptions
+  );
   const scopeOrgs = scopeOrgsQuery.data;
   const childOrganizations = useMemo(() => scopeOrgs?.children ?? [], [scopeOrgs]);
   const isParentOrg = childOrganizations.length > 0;
