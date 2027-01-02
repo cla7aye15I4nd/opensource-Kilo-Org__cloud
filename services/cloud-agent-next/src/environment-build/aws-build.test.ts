@@ -965,7 +965,7 @@ describe('AWS build admission authority', () => {
     expect(resolveBuildScmCredential.mock.calls[0]?.[0]).toMatchObject({ grantValidated: true });
   });
 
-  it('caches decrypted BYOC configuration within TTL and invalidates failures and explicit clears', async () => {
+  it('caches decrypted BYOC configuration within TTL and recovers after expiry and failures', async () => {
     let now = 1_000_000;
     const reference = vi.fn(async () => input.reference as unknown as EnvironmentReference);
     const actorAccess = vi.fn(async () => 'manage' as const);
@@ -979,20 +979,16 @@ describe('AWS build admission authority', () => {
     expect(reference).toHaveBeenCalledTimes(2);
     expect(actorAccess).toHaveBeenCalledTimes(2);
 
-    now += 15_000;
+    now += AWS_BYOC_CONFIGURATION_CACHE_TTL_MS;
     await expect(admit()).resolves.toMatchObject({ ok: true });
     expect(resolveByocConfig).toHaveBeenCalledTimes(2);
 
-    services.invalidateByocConfig();
-    await expect(admit()).resolves.toMatchObject({ ok: true });
-    expect(resolveByocConfig).toHaveBeenCalledTimes(3);
-
-    services.invalidateByocConfig();
+    now += AWS_BYOC_CONFIGURATION_CACHE_TTL_MS;
     resolveByocConfig.mockRejectedValueOnce(new Error('configuration unavailable'));
     await expect(admit()).resolves.toMatchObject({ ok: false, status: 503 });
-    expect(resolveByocConfig).toHaveBeenCalledTimes(4);
+    expect(resolveByocConfig).toHaveBeenCalledTimes(3);
     await expect(admit()).resolves.toMatchObject({ ok: true });
-    expect(resolveByocConfig).toHaveBeenCalledTimes(5);
+    expect(resolveByocConfig).toHaveBeenCalledTimes(4);
   });
 
   it('deduplicates concurrent BYOC configuration resolutions', async () => {

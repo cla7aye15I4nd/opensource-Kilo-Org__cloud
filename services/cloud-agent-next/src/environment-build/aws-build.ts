@@ -72,11 +72,6 @@ export function createAwsByocConfigurationCache(input: {
       input.now()
     );
   }
-  function invalidateAll(): void {
-    values.clear();
-    inflight.clear();
-    invalidateAwsEc2BuildTargetRuntimeCache(undefined, input.now());
-  }
   function resolve(source: ByocSource): Promise<AwsEc2ByocConfiguration> {
     const sourceKey = key(source);
     const now = input.now();
@@ -141,7 +136,7 @@ export function createAwsByocConfigurationCache(input: {
     inflight.set(sourceKey, { promise: started, token, startedAt });
     return started;
   }
-  return { resolve, invalidate, invalidateAll };
+  return { resolve, invalidate };
 }
 
 /** The build's allowlist, including every repository host it checks out from. */
@@ -488,7 +483,6 @@ export function createAwsEnvironmentBuildServices(
       if (scm.state(scmTarget(contexts.pinned(buildId))) !== 'retired')
         throw new BuildInactiveError();
     },
-    invalidateByocConfig: (): void => byocConfiguration.invalidateAll(),
     async audit(buildId: string, proof: AwsEgressProof, value: unknown) {
       try {
         const verified = await verifyAdmissionAuthority(buildId);
