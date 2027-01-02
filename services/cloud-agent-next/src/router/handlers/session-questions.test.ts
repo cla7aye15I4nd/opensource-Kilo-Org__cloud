@@ -9,6 +9,7 @@
  * deterministically.
  */
 import { TRPCError } from '@trpc/server';
+import type * as MetadataModule from '../../session/metadata.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as ModelPreflightModule from '../../session/model-preflight.js';
 
@@ -25,7 +26,8 @@ vi.mock('../../session-access.js', () => ({
   requireCurrentSessionAccess: requireCurrentSessionAccessMock,
 }));
 
-vi.mock('../../session/metadata.js', () => ({
+vi.mock('../../session/metadata.js', async importOriginal => ({
+  ...(await importOriginal<typeof MetadataModule>()),
   fetchSessionMetadata: fetchSessionMetadataMock,
 }));
 

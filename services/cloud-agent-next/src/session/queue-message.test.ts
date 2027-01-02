@@ -23,7 +23,10 @@ vi.mock('./model-preflight.js', async importOriginal => ({
 
 const fetchSessionMetadata = vi.hoisted(() => vi.fn());
 
-vi.mock('./metadata.js', () => ({ fetchSessionMetadata }));
+vi.mock('./metadata.js', async importOriginal => ({
+  ...(await importOriginal<typeof MetadataModule>()),
+  fetchSessionMetadata,
+}));
 
 vi.mock('@kilocode/worker-utils/runtime-authorization', () => ({
   createRuntimeAuthorization: vi.fn(async () => ({

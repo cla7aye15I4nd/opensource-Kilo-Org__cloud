@@ -6,6 +6,7 @@ import type {
 const mockFetchSessionMetadata = jest.fn();
 const mockGetRuntimeToken = jest.fn();
 jest.mock('../../../../../../services/cloud-agent-next/src/session/metadata', () => ({
+  ...jest.requireActual('../../../../../../services/cloud-agent-next/src/session/metadata'),
   fetchSessionMetadata: (...args: unknown[]) => mockFetchSessionMetadata(...args),
 }));
 jest.mock('../../../../../../services/cloud-agent-next/src/sandbox-session/session-stub', () => ({

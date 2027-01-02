@@ -30,11 +30,7 @@ import {
   ControlPlaneMessageInputError,
 } from './control-plane-session-input.js';
 import type { ControlPlanePromptPayload } from '../shared/control-plane-protocol.js';
-import {
-  assertPrefetchedMetadataIdentity,
-  preflightExistingPromptModel,
-  preflightSessionRuntime,
-} from './model-preflight.js';
+import { preflightExistingPromptModel, preflightSessionRuntime } from './model-preflight.js';
 import { sendSessionDO } from './session-send-rpc.js';
 import { readSessionDO } from './session-read-rpc.js';
 import {
@@ -44,7 +40,8 @@ import {
 } from '@kilocode/worker-utils/runtime-authorization';
 import { readCloudAgentNextSecret, secretReadFailure } from '../secrets.js';
 import type { SecretsExecutionContext } from '@kilocode/secrets-client';
-import { fetchSessionMetadata } from './metadata.js';
+import { assertPrefetchedMetadataIdentity, fetchSessionMetadata } from './metadata.js';
+import { hasPolicyBearingClaims } from './policy-bearing-token.js';
 import jwt from 'jsonwebtoken';
 import { logRuntimeAuthorizationDiagnostic } from './runtime-authorization-diagnostics.js';
 import { runtimeAuthorizationLifetime } from './runtime-authorization-lifetime.js';
@@ -58,7 +55,7 @@ import { V1Failure, invalid } from '../v1/errors.js';
 import { requireSandbox } from '../v1/workspaces.js';
 import { ISOLATED_REPOSITORY_MODEL } from '../kilo/isolated-repository-gateway.js';
 
-export { assertPrefetchedMetadataIdentity } from './model-preflight.js';
+export { assertPrefetchedMetadataIdentity } from './metadata.js';
 
 type AdmissionFailureCode = Extract<SessionMessageAdmissionResult, { success: false }>['code'];
 type NonTransientExecutionCode = Exclude<AdmissionFailureCode, RetryableResultCode>;
@@ -261,11 +258,7 @@ export function resolveRuntimeAuthorizationInspection(
   }
   const claims = authToken ? jwt.decode(authToken) : null;
   const scoped = claims !== null && typeof claims === 'object';
-  if (
-    !ctx.utsWrite &&
-    !ctx.requireRuntimeAuthorization &&
-    (!scoped || !('aud' in claims || 'tokenPurpose' in claims || 'credentialExchange' in claims))
-  ) {
+  if (!ctx.utsWrite && !ctx.requireRuntimeAuthorization && !hasPolicyBearingClaims(claims)) {
     return {
       needsStatus: false,
       inspection: { workspaceSessionId: undefined, decodedClaims: claims },
