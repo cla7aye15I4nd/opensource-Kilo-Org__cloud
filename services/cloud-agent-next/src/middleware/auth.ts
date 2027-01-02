@@ -30,6 +30,10 @@ import { cloudAgentFeedEnv } from '../uts/feed-auth.js';
 import { readCloudAgentNextSecret, secretReadFailure } from '../secrets.js';
 import { requestContext } from '../request-context.js';
 import { validateKiloToken } from '../validate-kilo-token.js';
+import {
+  canonicalOrganizationId,
+  canonicalOrganizationUuidSchema,
+} from '../shared/organization-id.js';
 import { logger } from '../logger.js';
 import {
   INTERNAL_API_KEY_HEADER,
@@ -187,12 +191,6 @@ function readRouteOf(
     : { route: 'sessions.read.org', requestOrg };
 }
 
-/** A canonical lowercase organization id, or null when `value` is not one. */
-function canonicalOrganizationId(value: string): string | null {
-  const parsed = z.uuid().safeParse(value.toLowerCase());
-  return parsed.success ? parsed.data : null;
-}
-
 const kiloApiGate = createUtsUserGate({
   audience: 'kilo-api',
   routes: {
@@ -267,7 +265,7 @@ async function organizationSsoRefusal(
     if (cache) {
       const key = authCacheKey([
         connectionString,
-        organizationId.toLowerCase(),
+        canonicalOrganizationId(organizationId),
         sortedUniqueAmrOrNull(proof.amr),
         proof.tokenOrganizationId ?? null,
         proof.ssoOrganizationId ?? null,
@@ -932,17 +930,11 @@ export const authMiddleware = createMiddleware<HonoContext>(
       const rawRequestOrg = c.req.header(ORGANIZATION_ID_HEADER);
       let requestOrg: string | undefined;
       if (rawRequestOrg !== undefined) {
-        const canonicalOrg = canonicalOrganizationId(rawRequestOrg);
-        if (canonicalOrg === null) {
-          if (family === 'uts') {
-            return buildTrpcErrorResponse(
-              400,
-              'Invalid organization id',
-              procedureName ?? undefined
-            );
-          }
-        } else {
-          requestOrg = canonicalOrg;
+        const parsedOrg = canonicalOrganizationUuidSchema.safeParse(rawRequestOrg);
+        if (parsedOrg.success) {
+          requestOrg = parsedOrg.data;
+        } else if (family === 'uts') {
+          return buildTrpcErrorResponse(400, 'Invalid organization id', procedureName ?? undefined);
         }
       }
       if (
