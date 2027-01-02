@@ -17,11 +17,14 @@ type ResponsesRequest = Extract<GatewayRequest, { kind: 'responses' }>;
 const MODEL = 'reflection/beam-free';
 const placeholderDetail = { type: 'reasoning.text', text: REASONING_PLACEHOLDER };
 
+let debug: jest.SpiedFunction<typeof console.debug>;
 let warn: jest.SpiedFunction<typeof console.warn>;
 beforeEach(() => {
+  debug = jest.spyOn(console, 'debug').mockImplementation(() => undefined);
   warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
 });
 afterEach(() => {
+  debug.mockRestore();
   warn.mockRestore();
 });
 
@@ -315,17 +318,18 @@ describe('addReflectionReasoningPlaceholders for responses', () => {
 });
 
 describe('addReflectionReasoningPlaceholders logging', () => {
-  it('logs the number of placeholders when the request was mutated', () => {
+  it('logs the number of placeholders at debug level when the request was mutated', () => {
     const request = makeChatRequest({});
     request.body.messages.push({ role: 'assistant', content: '6' });
 
     addReflectionReasoningPlaceholders(MODEL, request);
 
-    expect(warn).toHaveBeenCalledTimes(1);
-    expect(warn).toHaveBeenCalledWith(
+    expect(debug).toHaveBeenCalledTimes(1);
+    expect(debug).toHaveBeenCalledWith(
       '[addReflectionReasoningPlaceholders] mutated request with reasoning placeholders',
       { model: MODEL, requestKind: 'chat_completions', placeholderCount: 2 }
     );
+    expect(warn).not.toHaveBeenCalled();
   });
 
   it('does not log when every assistant turn has reasoning', () => {
@@ -333,6 +337,7 @@ describe('addReflectionReasoningPlaceholders logging', () => {
 
     addReflectionReasoningPlaceholders(MODEL, request);
 
+    expect(debug).not.toHaveBeenCalled();
     expect(warn).not.toHaveBeenCalled();
   });
 
@@ -372,11 +377,12 @@ describe('addReflectionReasoningPlaceholders logging', () => {
     ({ kind, request }) => {
       addReflectionReasoningPlaceholders(MODEL, request);
 
-      expect(warn).toHaveBeenCalledWith(expect.any(String), {
+      expect(debug).toHaveBeenCalledWith(expect.any(String), {
         model: MODEL,
         requestKind: kind,
         placeholderCount: 2,
       });
+      expect(warn).not.toHaveBeenCalled();
     }
   );
 });

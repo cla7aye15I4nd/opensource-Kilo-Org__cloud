@@ -175,7 +175,7 @@ export function addReflectionReasoningPlaceholders(model: string, request: Gatew
     }
   })();
   if (placeholderCount > 0) {
-    console.warn(
+    console.debug(
       '[addReflectionReasoningPlaceholders] mutated request with reasoning placeholders',
       {
         model,
