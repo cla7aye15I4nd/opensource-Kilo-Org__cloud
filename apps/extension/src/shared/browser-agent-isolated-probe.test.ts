@@ -2,14 +2,20 @@
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
 import {
-  maskIsolatedAgentScreenshot,
+  maskIsolatedScreenshotData,
   readIsolatedFrames,
+  readIsolatedScreenshotGeometry,
   readIsolatedScreenshotMask,
   readIsolatedSensitivePresence,
   readIsolatedSnapshotProbes,
 } from './browser-agent-isolated-probe';
-import type { IsolatedAgentProbe, IsolatedProbeResult } from './browser-agent-isolated-probe';
+import type {
+  IsolatedAgentProbe,
+  IsolatedProbeResult,
+  IsolatedScreenshotGeometry,
+} from './browser-agent-isolated-probe';
 import { runIsolatedAgentProbe } from './browser-agent-isolated-probe-script';
+import { runKiloBrowserTool } from './browser-tool-dispatch';
 import {
   classifyFocusedElement,
   classifyTargetElement,
@@ -2037,12 +2043,17 @@ describe('isolated screenshot mask', () => {
       },
     });
 
+    const geometry = (await readIsolatedScreenshotGeometry(probe, frames, [
+      SHOP,
+    ])) as IsolatedScreenshotGeometry;
+
+    expect(geometry).toHaveProperty('boxes');
+
     await expect(
-      maskIsolatedAgentScreenshot({
+      maskIsolatedScreenshotData({
+        boxes: geometry.boxes,
         capture: { ok: true, value: { dataUrl } },
-        frames,
-        probe,
-        readableOrigins: [SHOP],
+        viewport: geometry.viewport,
       })
     ).resolves.toMatchObject({ ok: true });
     expect(fillRect).toHaveBeenCalledWith(20, 20, 40, 40);
@@ -2058,13 +2069,17 @@ describe('isolated screenshot mask', () => {
         },
       },
     });
+    const geometry = (await readIsolatedScreenshotGeometry(probe, frames, [
+      SHOP,
+    ])) as IsolatedScreenshotGeometry;
+
+    expect(geometry).toHaveProperty('boxes');
 
     await expect(
-      maskIsolatedAgentScreenshot({
+      maskIsolatedScreenshotData({
+        boxes: geometry.boxes,
         capture: { ok: true, value: { dataUrl: 'data:image/png;base64,AAAA' } },
-        frames,
-        probe,
-        readableOrigins: [SHOP],
+        viewport: geometry.viewport,
       })
     ).resolves.toStrictEqual({
       error: 'The screenshot could not be masked for this caller.',
@@ -2072,15 +2087,26 @@ describe('isolated screenshot mask', () => {
     });
   });
 
-  it('returns no image when the page geometry cannot be read', async () => {
+  it('fails closed when the page geometry cannot be read', async () => {
+    const probe = fakeProbe({
+      0: { frame: { origin: SHOP, parentFrameId: null, url: `${SHOP}/` } },
+    });
+    const session = {
+      backend: 'scripting',
+      callTool: () =>
+        Promise.resolve({ ok: true, value: { dataUrl: 'data:image/png;base64,AAAA' } }),
+      getToolUnavailableError: vi.fn(),
+      isolatedProbe: probe,
+    } as unknown as Parameters<typeof runKiloBrowserTool>[0]['session'];
+
     await expect(
-      maskIsolatedAgentScreenshot({
-        capture: { ok: true, value: { dataUrl: 'data:image/png;base64,AAAA' } },
-        frames,
-        probe: fakeProbe({}),
-        readableOrigins: [SHOP],
+      runKiloBrowserTool({
+        arguments: { scale: 'css' },
+        options: { agentScope: { readableOrigins: [SHOP] } },
+        session,
+        toolName: 'browser_take_screenshot',
       })
-    ).resolves.toMatchObject({ ok: false });
+    ).resolves.toStrictEqual({ error: MASK_ERROR, ok: false });
   });
 
   it('probes only the main frame and readable frames', async () => {
