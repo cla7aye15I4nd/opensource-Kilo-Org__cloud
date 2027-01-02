@@ -30,6 +30,7 @@ const mocks = vi.hoisted(() => {
   const manager = {
     label: 'manager',
     destroy: vi.fn(),
+    noteSpawnedSession: vi.fn(),
     respondToPermission: vi.fn(),
     seedCatalogSession: vi.fn(),
     switchSession: vi.fn(),
@@ -191,6 +192,26 @@ describe('AgentSessionProvider live manager registry', () => {
     });
     expect(mocks.manager.seedCatalogSession).toHaveBeenCalledTimes(2);
     expect(mocks.manager.seedCatalogSession).toHaveBeenLastCalledWith(refreshedCatalogSession);
+    unmount();
+  });
+
+  it('registers a pending-ingest open as spawned before the initial switch', async () => {
+    mocks.route.params = { 'session-id': 'provider-session-spawned' };
+    const { unmount } = await renderWithProviders(
+      <AgentSessionProvider pendingIngest>{null}</AgentSessionProvider>
+    );
+
+    expect(mocks.manager.noteSpawnedSession).toHaveBeenCalledWith('provider-session-spawned');
+    unmount();
+  });
+
+  it('does not register an ordinary open as spawned', async () => {
+    mocks.route.params = { 'session-id': 'provider-session-ordinary' };
+    const { unmount } = await renderWithProviders(
+      <AgentSessionProvider>{null}</AgentSessionProvider>
+    );
+
+    expect(mocks.manager.noteSpawnedSession).not.toHaveBeenCalled();
     unmount();
   });
 

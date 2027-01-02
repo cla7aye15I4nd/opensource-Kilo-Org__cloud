@@ -106,6 +106,10 @@ import { findLatestContextUsage } from './context-usage';
 import type { ContextUsage } from './context-usage';
 import { CLI_MODEL_ID, cliModelLabel } from './cli-model';
 import { readCloudSnapshotPage, type SnapshotRead } from './cloud-agent-transport';
+import {
+  FETCH_SESSION_NOT_FOUND_RETRY_DELAY_MS,
+  SPAWNED_NOT_FOUND_MAX_ATTEMPTS,
+} from './session-fetch';
 
 /**
  * The machine kind of a failed session-history read, carried beside
@@ -457,10 +461,10 @@ type SessionManagerConfig = {
   isStalledTransportError?: (err: unknown) => boolean;
   /**
    * Opt-in for a consumer that opens a session immediately after creating it
-   * (the extension's CLI target). A just-created session can answer NOT_FOUND
-   * until its row is readable, so inside the window the open keeps loading and
-   * retries instead of latching the terminal not-available state. Absent, a
-   * NOT_FOUND stays terminal, which is what web and mobile expect.
+   * (the extension's CLI target and mobile). A just-created session can answer
+   * NOT_FOUND until its row is readable, so inside the window the open keeps
+   * loading and retries instead of latching the terminal not-available state.
+   * Absent, a NOT_FOUND stays terminal, which is what web expects.
    */
   spawnedSessionOpen?: SpawnedSessionOpenOptions;
   /**
@@ -884,9 +888,6 @@ export type SpawnedSessionOpenOptions = {
   /** Cap on NOT_FOUND retries per spawned session, so a missing row still surfaces. */
   maxAttempts?: number;
 };
-
-const DEFAULT_SPAWNED_RETRY_DELAY_MS = 1_000;
-const DEFAULT_SPAWNED_MAX_ATTEMPTS = 10;
 
 /**
  * Terminal not-available text for a session the backend answered 404, used by
@@ -3140,7 +3141,7 @@ function createSessionManager(config: CreateSessionManagerConfig): SessionManage
       spawnedSessions.delete(kiloSessionId);
       return false;
     }
-    const maxAttempts = options.maxAttempts ?? DEFAULT_SPAWNED_MAX_ATTEMPTS;
+    const maxAttempts = options.maxAttempts ?? SPAWNED_NOT_FOUND_MAX_ATTEMPTS;
     if (spawned.attempts >= maxAttempts) {
       spawnedSessions.delete(kiloSessionId);
       return false;
@@ -3176,7 +3177,7 @@ function createSessionManager(config: CreateSessionManagerConfig): SessionManage
    * or the retry budget runs out.
    */
   function scheduleSpawnedRetry(open: SessionOpen): void {
-    const delay = config.spawnedSessionOpen?.retryDelayMs ?? DEFAULT_SPAWNED_RETRY_DELAY_MS;
+    const delay = config.spawnedSessionOpen?.retryDelayMs ?? FETCH_SESSION_NOT_FOUND_RETRY_DELAY_MS;
     clearSpawnedRetry(open.kiloSessionId);
     spawnedRetryTimers.set(
       open.kiloSessionId,

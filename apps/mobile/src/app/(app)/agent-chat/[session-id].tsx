@@ -1,5 +1,8 @@
 /* eslint-disable max-lines -- The route keeps its open-identity fences and metadata refresh coordinator together. */
-import { type KiloSessionId } from '@kilocode/cloud-agent-sdk';
+import {
+  FETCH_SESSION_NOT_FOUND_RETRY_DELAY_MS,
+  type KiloSessionId,
+} from '@kilocode/cloud-agent-sdk';
 import { type Href, useLocalSearchParams } from 'expo-router';
 import { hashKey, useQuery, useQueryClient } from '@tanstack/react-query';
 import { View } from 'react-native';
@@ -196,14 +199,12 @@ export default function SessionDetailScreen() {
       },
       // kilocode_change - C3b: TanStack Query's default retryDelay is
       // exponential backoff (1s, 2s, 4s, 8s, ... capped at 30s), which
-      // would stretch the 8-attempt ceiling well past the "~8s is
-      // generous" budget the spawned-row window actually needs. Pin a
-      // flat 1s cadence so 8 attempts stay close to 8 seconds elapsed,
-      // matching the plan's stated timing. Only in effect while a retry is
-      // allowed at all (a `NOT_FOUND` within the budget) — every other code
-      // returns `false` on the first failure, so this delay is never
-      // consulted.
-      retryDelay: 1000,
+      // would stretch the shared attempt ceiling well past the pending-ingest
+      // window. Pin the shared flat cadence so the attempt ceiling stays close
+      // to its expected elapsed time. Only in effect while a retry is allowed
+      // at all (a `NOT_FOUND` within the budget) — every other code returns
+      // `false` on the first failure, so this delay is never consulted.
+      retryDelay: FETCH_SESSION_NOT_FOUND_RETRY_DELAY_MS,
     }
   );
   // A param the store cannot address as a session id never starts a
@@ -648,6 +649,7 @@ export default function SessionDetailScreen() {
       organizationId={organizationId}
       restoredUserId={restoredUserId ?? undefined}
       clonedSessionId={cloned === '1' ? (sessionId as KiloSessionId) : undefined}
+      pendingIngest={pendingIngest}
       initialCatalogSession={initialCatalogSession}
     >
       <SessionDetailContent

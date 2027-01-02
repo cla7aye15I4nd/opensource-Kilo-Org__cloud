@@ -8,6 +8,7 @@ import { type AgentAttachmentSubmissionPayload } from '@/lib/agent-attachments/a
 import { SPAWNED_NOT_FOUND_MAX_ATTEMPTS } from '@/lib/spawned-not-found-retry';
 import {
   type CloudAgentSessionId,
+  FETCH_SESSION_NOT_FOUND_RETRY_DELAY_MS,
   type KiloSessionId,
   type SessionInfo,
   type SessionManager,
@@ -134,7 +135,6 @@ const { cacheToolAttachment: mockedCacheToolAttachment } =
 const cacheToolAttachmentMock = vi.mocked(mockedCacheToolAttachment);
 const {
   createMobileAgentSessionManager,
-  fetchSessionWithNotFoundRetry,
   isCancelQueuedUpgradeRequired,
   isCloudPrepareRetryableError,
   isStalledTransportError,
@@ -419,100 +419,38 @@ describe('isCloudPrepareRetryableError', () => {
   });
 });
 
-describe('fetchSessionWithNotFoundRetry', () => {
-  // Production return type is SessionWithRuntimeState; tests inject a minimal
-  // stand-in via `query` and only assert retry/cadence behavior.
-  type QueryFn = NonNullable<Parameters<typeof fetchSessionWithNotFoundRetry>[1]>['query'];
-  const ok = { ok: true } as unknown as Awaited<ReturnType<NonNullable<QueryFn>>>;
-
-  it('returns on the first successful query without sleeping', async () => {
-    const queryMock = vi.fn(async () => ok);
-    const sleep = vi.fn(async () => undefined);
-    await expect(
-      fetchSessionWithNotFoundRetry(SESSION_ID, {
-        query: queryMock as unknown as QueryFn,
-        sleep,
-      })
-    ).resolves.toBe(ok);
-    expect(queryMock).toHaveBeenCalledTimes(1);
-    expect(sleep).not.toHaveBeenCalled();
+describe('createMobileAgentSessionManager spawned session retry', () => {
+  beforeEach(() => {
+    configHolder.current = null;
+    mockCreateSessionManager.mockClear();
+    getWithRuntimeStateQuery.mockReset();
   });
 
-  it('retries NOT_FOUND up to the spawned budget then succeeds', async () => {
-    const queryMock = vi
-      .fn()
-      .mockRejectedValueOnce(notFoundError())
-      .mockRejectedValueOnce(notFoundError())
-      .mockResolvedValueOnce(ok);
-    const sleep = vi.fn(async (_ms: number) => undefined);
-    const random = vi.spyOn(Math, 'random').mockReturnValueOnce(0).mockReturnValue(1);
-
-    try {
-      await expect(
-        fetchSessionWithNotFoundRetry(SESSION_ID, {
-          query: queryMock as unknown as QueryFn,
-          sleep,
-        })
-      ).resolves.toBe(ok);
-    } finally {
-      random.mockRestore();
+  function setup(): SessionManagerConfig {
+    const options = { store: {}, userWebConnection: {} };
+    createMobileAgentSessionManager(options as never);
+    const config = configHolder.current;
+    if (config === null) {
+      throw new Error('createSessionManager did not capture a config');
     }
+    return config;
+  }
 
-    expect(queryMock).toHaveBeenCalledTimes(3);
-    expect(sleep).toHaveBeenCalledTimes(2);
-    expect(sleep.mock.calls.map(([ms]) => ms)).toStrictEqual([250, 1000]);
+  it('configures the shared spawned-session grace window', () => {
+    const config = setup();
+    expect(config.spawnedSessionOpen).toStrictEqual({
+      graceMs: SPAWNED_NOT_FOUND_MAX_ATTEMPTS * FETCH_SESSION_NOT_FOUND_RETRY_DELAY_MS,
+    });
   });
 
-  it('exhausts SPAWNED_NOT_FOUND_MAX_ATTEMPTS retries then throws', async () => {
-    const queryMock = vi.fn(async () => {
-      throw notFoundError();
+  it('makes one runtime metadata read per fetchSession attempt on NOT_FOUND', async () => {
+    getWithRuntimeStateQuery.mockRejectedValueOnce(notFoundError());
+    const config = setup();
+
+    await expect(config.fetchSession(SESSION_ID)).rejects.toMatchObject({
+      data: { code: 'NOT_FOUND' },
     });
-    const sleep = vi.fn(async () => undefined);
-
-    await expect(
-      fetchSessionWithNotFoundRetry(SESSION_ID, {
-        query: queryMock as unknown as QueryFn,
-        sleep,
-      })
-    ).rejects.toMatchObject({ data: { code: 'NOT_FOUND' } });
-
-    // 1 initial + SPAWNED_NOT_FOUND_MAX_ATTEMPTS retries
-    expect(queryMock).toHaveBeenCalledTimes(SPAWNED_NOT_FOUND_MAX_ATTEMPTS + 1);
-    expect(sleep).toHaveBeenCalledTimes(SPAWNED_NOT_FOUND_MAX_ATTEMPTS);
-  });
-
-  it('fails immediately on a non-NOT_FOUND error', async () => {
-    const error = Object.assign(new Error('boom'), { data: { code: 'INTERNAL_SERVER_ERROR' } });
-    const queryMock = vi.fn(async () => {
-      throw error;
-    });
-    const sleep = vi.fn(async () => undefined);
-
-    await expect(
-      fetchSessionWithNotFoundRetry(SESSION_ID, {
-        query: queryMock as unknown as QueryFn,
-        sleep,
-      })
-    ).rejects.toBe(error);
-    expect(queryMock).toHaveBeenCalledTimes(1);
-    expect(sleep).not.toHaveBeenCalled();
-  });
-
-  it('fails immediately when the error has no tRPC code', async () => {
-    const error = new Error('network');
-    const queryMock = vi.fn(async () => {
-      throw error;
-    });
-    const sleep = vi.fn(async () => undefined);
-
-    await expect(
-      fetchSessionWithNotFoundRetry(SESSION_ID, {
-        query: queryMock as unknown as QueryFn,
-        sleep,
-      })
-    ).rejects.toBe(error);
-    expect(queryMock).toHaveBeenCalledTimes(1);
-    expect(sleep).not.toHaveBeenCalled();
+    expect(getWithRuntimeStateQuery).toHaveBeenCalledTimes(1);
   });
 });
 

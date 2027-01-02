@@ -32,6 +32,8 @@ type AgentSessionProviderProps = {
   restoredUserId?: string;
   /** Set when the route opens a session just cloned onto a remote CLI. */
   clonedSessionId?: KiloSessionId;
+  /** Set when the route opens a session whose ingest row may still be pending. */
+  pendingIngest?: boolean;
   /** Route-level metadata already fetched for this session, if fresh. */
   initialCatalogSession?: InitialCatalogSession;
 };
@@ -41,11 +43,18 @@ export function AgentSessionProvider({
   organizationId,
   restoredUserId,
   clonedSessionId,
+  pendingIngest,
   initialCatalogSession,
 }: Readonly<AgentSessionProviderProps>) {
   const userWebConnection = useUserWebConnection();
   const storeRef = useRef(createStore());
   const managerRef = useRef<MobileAgentSessionManager | null>(null);
+  // The provider only mounts on the agent-chat route, so the route's session id
+  // is the session this manager owns. Read it before creating the manager so a
+  // pending-ingest open is registered as spawned before the child's initial
+  // `switchSession` can race the not-yet-ingested row.
+  const params = useLocalSearchParams<{ 'session-id'?: string | string[] }>();
+  const sessionId = parseParam(params['session-id']);
   // Route metadata that has already been handed to the manager. Compared by
   // value because the route recomputes the object on every render, so only a
   // genuinely new observation is seeded into the mounted manager.
@@ -59,7 +68,7 @@ export function AgentSessionProvider({
   const scopeUserId = owner.userId ?? restoredUserId ?? '';
   const previousSeed = seededCatalogSession.current;
   if (managerRef.current === null) {
-    managerRef.current = createMobileAgentSessionManager({
+    const manager = createMobileAgentSessionManager({
       store: storeRef.current,
       userWebConnection,
       organizationId,
@@ -67,6 +76,10 @@ export function AgentSessionProvider({
       clonedSessionId,
       initialCatalogSession,
     });
+    if (pendingIngest && sessionId !== null) {
+      manager.noteSpawnedSession(sessionId as KiloSessionId);
+    }
+    managerRef.current = manager;
     seededCatalogSession.current = initialCatalogSession;
   } else if (
     initialCatalogSession !== undefined &&
@@ -79,13 +92,9 @@ export function AgentSessionProvider({
     seededCatalogSession.current = initialCatalogSession;
   }
 
-  // The provider only mounts on the agent-chat route, so the route's session id
-  // is the session this manager owns. Publishing it lets the front-approval
-  // orchestrator answer through this live connection instead of attaching a
-  // second one to a relay that allows a single owner per session.
-  const params = useLocalSearchParams<{ 'session-id'?: string | string[] }>();
-  const sessionId = parseParam(params['session-id']);
-
+  // Publishing the active session id lets the front-approval orchestrator
+  // answer through this live connection instead of attaching a second one to
+  // a relay that allows a single owner per session.
   useEffect(() => {
     if (sessionId === null) {
       return undefined;

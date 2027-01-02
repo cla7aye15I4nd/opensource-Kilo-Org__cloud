@@ -27,11 +27,8 @@ vi.mock<typeof import('@kilocode/cloud-agent-sdk')>(
   })
 );
 
-const {
-  createExtensionAgentSessionManager,
-  fetchSessionWithNotFoundRetry,
-  readFetchSessionErrorCode,
-} = await import('./extension-agent-session-manager');
+const { createExtensionAgentSessionManager, readFetchSessionErrorCode } =
+  await import('./extension-agent-session-manager');
 const { getCloudAgentWsUrl } = await import('./cloud-agent-config');
 
 const SESSION_ID = 'ses_test_session_id_0000000001' as KiloSessionId;
@@ -253,204 +250,6 @@ describe('readFetchSessionErrorCode', () => {
   it('returns undefined for non-objects', () => {
     expect(readFetchSessionErrorCode(null)).toBeUndefined();
     expect(readFetchSessionErrorCode('nope')).toBeUndefined();
-  });
-});
-
-describe('fetchSessionWithNotFoundRetry', () => {
-  type QueryFn = NonNullable<Parameters<typeof fetchSessionWithNotFoundRetry>[1]>['query'];
-  const ok = { ok: true } as unknown as Awaited<ReturnType<NonNullable<QueryFn>>>;
-
-  it('returns on the first successful query without sleeping', async () => {
-    const queryMock = vi.fn(async () => ok);
-    const sleep = vi.fn(async () => {});
-    await expect(
-      fetchSessionWithNotFoundRetry(SESSION_ID, {
-        query: queryMock as unknown as QueryFn,
-        sleep,
-      })
-    ).resolves.toBe(ok);
-    expect(queryMock).toHaveBeenCalledTimes(1);
-    expect(sleep).not.toHaveBeenCalled();
-  });
-
-  it('retries NOT_FOUND up to 8 times then succeeds on the 9th', async () => {
-    const queryMock = vi
-      .fn()
-      .mockRejectedValueOnce(notFoundError())
-      .mockRejectedValueOnce(notFoundError())
-      .mockRejectedValueOnce(notFoundError())
-      .mockRejectedValueOnce(notFoundError())
-      .mockRejectedValueOnce(notFoundError())
-      .mockRejectedValueOnce(notFoundError())
-      .mockRejectedValueOnce(notFoundError())
-      .mockRejectedValueOnce(notFoundError())
-      .mockResolvedValueOnce(ok);
-    const sleep = vi.fn(async (_ms: number) => {});
-    const random = vi.spyOn(Math, 'random');
-    for (const value of [0, 1, 0.5, 0, 1, 0.5, 0, 1]) {
-      random.mockReturnValueOnce(value);
-    }
-
-    try {
-      await expect(
-        fetchSessionWithNotFoundRetry(SESSION_ID, {
-          query: queryMock as unknown as QueryFn,
-          sleep,
-        })
-      ).resolves.toBe(ok);
-    } finally {
-      random.mockRestore();
-    }
-
-    // 1 initial + 8 retries
-    expect(queryMock).toHaveBeenCalledTimes(9);
-    expect(sleep).toHaveBeenCalledTimes(8);
-    expect(sleep.mock.calls.map(([ms]) => ms)).toStrictEqual([
-      250, 1000, 750, 500, 1000, 750, 500, 1000,
-    ]);
-  });
-
-  it('uses delayMs as the base delay and caps exponential growth at 1000ms', async () => {
-    const queryMock = vi
-      .fn()
-      .mockRejectedValueOnce(notFoundError())
-      .mockRejectedValueOnce(notFoundError())
-      .mockRejectedValueOnce(notFoundError())
-      .mockRejectedValueOnce(notFoundError())
-      .mockRejectedValueOnce(notFoundError())
-      .mockResolvedValueOnce(ok);
-    const sleep = vi.fn(async (_ms: number) => {});
-    const random = vi.spyOn(Math, 'random').mockReturnValue(1);
-
-    try {
-      await expect(
-        fetchSessionWithNotFoundRetry(SESSION_ID, {
-          delayMs: 200,
-          query: queryMock as unknown as QueryFn,
-          sleep,
-        })
-      ).resolves.toBe(ok);
-    } finally {
-      random.mockRestore();
-    }
-
-    expect(queryMock).toHaveBeenCalledTimes(6);
-    expect(sleep.mock.calls.map(([ms]) => ms)).toStrictEqual([200, 400, 800, 1000, 1000]);
-  });
-
-  it('scales the retry cap above 1000ms when delayMs is larger', async () => {
-    const queryMock = vi
-      .fn()
-      .mockRejectedValueOnce(notFoundError())
-      .mockRejectedValueOnce(notFoundError())
-      .mockRejectedValueOnce(notFoundError())
-      .mockResolvedValueOnce(ok);
-    const sleep = vi.fn(async (_ms: number) => {});
-    const random = vi.spyOn(Math, 'random');
-    for (const value of [0, 1, 1]) {
-      random.mockReturnValueOnce(value);
-    }
-
-    try {
-      await expect(
-        fetchSessionWithNotFoundRetry(SESSION_ID, {
-          delayMs: 2000,
-          query: queryMock as unknown as QueryFn,
-          sleep,
-        })
-      ).resolves.toBe(ok);
-    } finally {
-      random.mockRestore();
-    }
-
-    expect(queryMock).toHaveBeenCalledTimes(4);
-    expect(sleep.mock.calls.map(([ms]) => ms)).toStrictEqual([1000, 2000, 2000]);
-  });
-
-  it('keeps every default retry delay positive, jittered, and bounded by 1000ms', async () => {
-    const queryMock = vi.fn(async () => {
-      throw notFoundError();
-    });
-    const delays: number[] = [];
-    const sleep = vi.fn(async (ms: number) => {
-      delays.push(ms);
-    });
-    const random = vi.spyOn(Math, 'random');
-    for (const value of [0, 0.25, 0.5, 0.75, 1, 0, 1, 0.5]) {
-      random.mockReturnValueOnce(value);
-    }
-
-    try {
-      await expect(
-        fetchSessionWithNotFoundRetry(SESSION_ID, {
-          query: queryMock as unknown as QueryFn,
-          sleep,
-        })
-      ).rejects.toMatchObject({ data: { code: 'NOT_FOUND' } });
-    } finally {
-      random.mockRestore();
-    }
-
-    expect(queryMock).toHaveBeenCalledTimes(9);
-    expect(sleep).toHaveBeenCalledTimes(8);
-    expect(delays).toHaveLength(8);
-    expect(Math.min(...delays)).toBeGreaterThan(0);
-    expect(Math.max(...delays)).toBeLessThanOrEqual(1000);
-    expect(delays[0]).toBeGreaterThanOrEqual(250);
-    expect(delays[0]).toBeLessThanOrEqual(500);
-    expect(new Set(delays).size).toBeGreaterThan(1);
-  });
-
-  it('exhausts 8 retries then throws on the 9th attempt', async () => {
-    const queryMock = vi.fn(async () => {
-      throw notFoundError();
-    });
-    const sleep = vi.fn(async () => {});
-
-    await expect(
-      fetchSessionWithNotFoundRetry(SESSION_ID, {
-        query: queryMock as unknown as QueryFn,
-        sleep,
-      })
-    ).rejects.toMatchObject({ data: { code: 'NOT_FOUND' } });
-
-    // 1 initial + 8 retries = 9 total calls
-    expect(queryMock).toHaveBeenCalledTimes(9);
-    expect(sleep).toHaveBeenCalledTimes(8);
-  });
-
-  it('fails immediately on non-NOT_FOUND error', async () => {
-    const error = Object.assign(new Error('boom'), { data: { code: 'INTERNAL_SERVER_ERROR' } });
-    const queryMock = vi.fn(async () => {
-      throw error;
-    });
-    const sleep = vi.fn(async () => {});
-
-    await expect(
-      fetchSessionWithNotFoundRetry(SESSION_ID, {
-        query: queryMock as unknown as QueryFn,
-        sleep,
-      })
-    ).rejects.toBe(error);
-    expect(queryMock).toHaveBeenCalledTimes(1);
-    expect(sleep).not.toHaveBeenCalled();
-  });
-
-  it('fails immediately when the error has no tRPC code', async () => {
-    const error = new Error('network');
-    const queryMock = vi.fn(async () => {
-      throw error;
-    });
-    const sleep = vi.fn(async () => {});
-
-    await expect(
-      fetchSessionWithNotFoundRetry(SESSION_ID, {
-        query: queryMock as unknown as QueryFn,
-        sleep,
-      })
-    ).rejects.toBe(error);
-    expect(queryMock).toHaveBeenCalledTimes(1);
-    expect(sleep).not.toHaveBeenCalled();
   });
 });
 
@@ -2817,27 +2616,18 @@ describe('createExtensionAgentSessionManager', () => {
       expect(data.gitBranch).toBe('fallback-branch');
     });
 
-    it('retries on NOT_FOUND and succeeds on a later attempt', async () => {
+    it('makes a single metadata read when the open answers NOT_FOUND', async () => {
       const trpc = makeTrpcMock();
-      vi.spyOn(trpc.cliSessionsV2.getWithRuntimeState, 'query')
-        .mockRejectedValueOnce(notFoundError())
-        .mockRejectedValueOnce(notFoundError())
-        .mockResolvedValue({
-          associatedPr: null,
-          cloud_agent_session_id: null,
-          created_on_platform: 'cli',
-          git_branch: null,
-          git_url: null,
-          organization_id: null,
-          runtimeState: null,
-          session_id: SESSION_ID,
-          title: 'found',
-          total_cost_microdollars: null,
-        });
+      const query = vi
+        .spyOn(trpc.cliSessionsV2.getWithRuntimeState, 'query')
+        .mockRejectedValue(notFoundError());
       const opts = { ...makeDefaultOptions(), trpcClient: trpc as never };
       createExtensionAgentSessionManager(opts);
-      const data = await capturedConfig!.fetchSession(SESSION_ID);
-      expect(data.title).toBe('found');
+
+      await expect(capturedConfig!.fetchSession(SESSION_ID)).rejects.toMatchObject({
+        data: { code: 'NOT_FOUND' },
+      });
+      expect(query).toHaveBeenCalledTimes(1);
     });
   });
 });

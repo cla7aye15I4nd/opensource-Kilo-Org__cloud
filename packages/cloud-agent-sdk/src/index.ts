@@ -61,7 +61,6 @@ export { sessionConfigFromFetchedSession } from './session-config';
 export {
   FETCH_SESSION_NOT_FOUND_RETRY_DELAY_MS,
   SPAWNED_NOT_FOUND_MAX_ATTEMPTS,
-  fetchSessionWithNotFoundRetry,
   readFetchSessionErrorCode,
 } from './session-fetch';
 export { customerBillingFailureSchema, parseCustomerBillingFailure } from './schemas';

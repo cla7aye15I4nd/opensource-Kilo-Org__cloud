@@ -1,4 +1,4 @@
-/* eslint-disable max-lines -- fetchSession NOT_FOUND retry helpers stay with the manager (M1). */
+/* eslint-disable max-lines -- keeps metadata caches and translators together. */
 import {
   type CloudAgentSessionId,
   type CloudSessionMetadata,
@@ -12,7 +12,6 @@ import {
   type ResolvedSession,
   type SessionManager,
   type SessionSnapshotPageOutcome,
-  fetchSessionWithNotFoundRetry as sharedFetchSessionWithNotFoundRetry,
   SPAWNED_NOT_FOUND_MAX_ATTEMPTS,
   type UserWebConnection,
 } from '@kilocode/cloud-agent-sdk';
@@ -163,38 +162,6 @@ async function defaultFetchSessionQuery(
   });
 }
 /* eslint-enable @typescript-eslint/promise-function-async, require-await */
-
-async function defaultFetchSessionSleep(ms: number): Promise<void> {
-  await new Promise<void>(resolve => {
-    setTimeout(() => {
-      resolve();
-    }, ms);
-  });
-}
-
-/**
- * Query `cliSessionsV2.getWithRuntimeState` with a NOT_FOUND retry so a
- * just-spawned or just-`/new`ed session can open on org routes (where the
- * route-level `cliSessionsV2.get` query is disabled). Personal routes get
- * the same budget harmlessly. Non-NOT_FOUND errors fail immediately.
- *
- * `query` and `sleep` are injectable for unit tests.
- */
-export function fetchSessionWithNotFoundRetry(
-  kiloSessionId: KiloSessionId,
-  options?: {
-    query?: (sessionId: KiloSessionId) => Promise<SessionWithRuntimeState>;
-    sleep?: (ms: number) => Promise<void>;
-    maxAttempts?: number;
-    delayMs?: number;
-  }
-): Promise<SessionWithRuntimeState> {
-  return sharedFetchSessionWithNotFoundRetry(kiloSessionId, {
-    ...options,
-    query: options?.query ?? defaultFetchSessionQuery,
-    sleep: options?.sleep ?? defaultFetchSessionSleep,
-  });
-}
 
 /**
  * Wait `ms`, or return early when `signal` aborts. Answers whether the abort
@@ -652,6 +619,11 @@ export function createMobileAgentSessionManager({
     // that know only the cloud-only `attachments` field (web) omit this and
     // keep remote sessions unsupported.
     supportsRemoteAttachmentParts: true,
+    // A pending-ingest open may race the session row; the manager owns the
+    // single NOT_FOUND retry policy within this grace window.
+    spawnedSessionOpen: {
+      graceMs: SPAWNED_NOT_FOUND_MAX_ATTEMPTS * FETCH_SESSION_NOT_FOUND_RETRY_DELAY_MS,
+    },
     isStalledTransportError,
     onToolAttachment: (partId, attachment) => {
       if (activeRootSessionId === undefined) {
@@ -956,8 +928,8 @@ export function createMobileAgentSessionManager({
           try {
             catalogRow = await pending;
           } catch {
-            // Fall through to the retrying read so a transient startup miss
-            // still gets its full NOT_FOUND budget.
+            // Fall through to the runtime read; a spawned open's NOT_FOUND
+            // retry is owned by the manager policy.
             catalogRow = null;
           }
           // The in-flight settlement stored the row; fetching consumes it.
@@ -1009,7 +981,7 @@ export function createMobileAgentSessionManager({
           };
         }
       }
-      const sessionResult = await fetchSessionWithNotFoundRetry(kiloSessionId);
+      const sessionResult = await defaultFetchSessionQuery(kiloSessionId);
       // The route mounted before its metadata read could settle (offline or
       // stalled): adopt the organization this read resolves so org-scoped
       // requests carry it. An explicit route scope always wins.
