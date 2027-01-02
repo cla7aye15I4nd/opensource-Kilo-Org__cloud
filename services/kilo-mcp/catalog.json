@@ -14277,10 +14277,7 @@
         },
         "kiloSessionId": {
           "type": "string",
-          "minLength": 30,
-          "maxLength": 30,
-          "format": "starts_with",
-          "pattern": "^ses_.*"
+          "pattern": "^[A-Za-z0-9_-]{1,255}$"
         },
         "cursor": {
           "type": "string",
@@ -14327,10 +14324,7 @@
         },
         "kiloSessionId": {
           "type": "string",
-          "minLength": 30,
-          "maxLength": 30,
-          "format": "starts_with",
-          "pattern": "^ses_.*"
+          "pattern": "^[A-Za-z0-9_-]{1,255}$"
         },
         "messageId": {
           "type": "string",
@@ -28898,10 +28892,7 @@
         },
         "kiloSessionId": {
           "type": "string",
-          "minLength": 30,
-          "maxLength": 30,
-          "format": "starts_with",
-          "pattern": "^ses_.*"
+          "pattern": "^[A-Za-z0-9_-]{1,255}$"
         },
         "cursor": {
           "type": "string",
@@ -28956,10 +28947,7 @@
         },
         "kiloSessionId": {
           "type": "string",
-          "minLength": 30,
-          "maxLength": 30,
-          "format": "starts_with",
-          "pattern": "^ses_.*"
+          "pattern": "^[A-Za-z0-9_-]{1,255}$"
         },
         "messageId": {
           "type": "string",

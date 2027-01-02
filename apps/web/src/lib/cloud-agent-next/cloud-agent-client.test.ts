@@ -214,7 +214,7 @@ describe('CloudAgentNextClient DO session history', () => {
     { ...input, sessionId: 'agent_12345678-1234-4234-9234-123456789abc' },
     { ...input, cursor: '' },
     { ...input, limit: 101 },
-    { ...input, kiloSessionId: 'workspace_12345678-1234-4234-9234-123456789abc' },
+    { ...input, kiloSessionId: 'legacy/session' },
   ])('rejects invalid page inputs before querying the Worker', async invalid => {
     await expect(
       new CloudAgentNextClient('control-token').getSessionMessagesPage(invalid)

@@ -290,4 +290,38 @@ describe('cloud agent session id catalog schemas', () => {
     expect(validator.validate({ ...base, cloudAgentSessionId: '' }).valid).toBe(false);
     expect(validator.validate({ ...base, cloudAgentSessionId: 'a'.repeat(257) }).valid).toBe(false);
   });
+
+  it.each([
+    'cloudAgentNext.getSessionMessagesPage',
+    'cloudAgentNext.getSessionToolPartDetail',
+    'organizations.cloudAgentNext.getSessionMessagesPage',
+    'organizations.cloudAgentNext.getSessionToolPartDetail',
+  ])('accepts stored non-canonical kiloSessionId reads on %s', path => {
+    const schema = catalog[path].inputSchema;
+    const properties = schema.properties as Record<string, unknown>;
+    expect(properties.kiloSessionId).toEqual({
+      type: 'string',
+      pattern: '^[A-Za-z0-9_-]{1,255}$',
+    });
+
+    const validator = new Validator(schema as Schema, '2020-12');
+    const base = {
+      sessionId: cloudAgentSessionId,
+      ...(path.startsWith('organizations.') ? { organizationId } : {}),
+      ...(path.endsWith('.getSessionToolPartDetail')
+        ? { messageId: 'msg_1', partId: 'prt_1' }
+        : {}),
+    };
+
+    for (const kiloSessionId of [
+      'ses_0123456789abAbCdEfGhIjKlMn',
+      'legacy-session-id',
+      'a'.repeat(255),
+    ]) {
+      expect(validator.validate({ ...base, kiloSessionId }).valid).toBe(true);
+    }
+    for (const kiloSessionId of ['', 'x'.repeat(256), 'legacy/session', 'legacy session', '..']) {
+      expect(validator.validate({ ...base, kiloSessionId }).valid).toBe(false);
+    }
+  });
 });
