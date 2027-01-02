@@ -382,6 +382,8 @@ export type PreparationOutputBuffer = {
 type RegisteredOutputBuffer = {
   flush(): void;
   invalidateAll(): void;
+  peekAttemptRevisions(attemptId: string): Map<string, number>;
+  peekAllRevisions(): Map<string, Map<string, number>>;
 };
 
 const outputBuffersByQueries = new WeakMap<SessionEventQueries, Set<RegisteredOutputBuffer>>();
@@ -396,6 +398,45 @@ function invalidateOutputBuffers(eventQueries: SessionEventQueries): void {
   const buffers = outputBuffersByQueries.get(eventQueries);
   if (buffers === undefined) return;
   for (const buffer of buffers) buffer.invalidateAll();
+}
+
+function mergeRevisions(target: Map<string, number>, incoming: Map<string, number>): void {
+  for (const [stepId, revision] of incoming) {
+    const existing = target.get(stepId);
+    if (existing === undefined || revision > existing) target.set(stepId, revision);
+  }
+}
+
+function peekBufferedStepRevisions(
+  eventQueries: SessionEventQueries,
+  attemptId: string
+): Map<string, number> {
+  const revisions = new Map<string, number>();
+  const buffers = outputBuffersByQueries.get(eventQueries);
+  if (buffers === undefined) return revisions;
+  for (const buffer of buffers) {
+    mergeRevisions(revisions, buffer.peekAttemptRevisions(attemptId));
+  }
+  return revisions;
+}
+
+function peekBufferedRevisionsByAttempt(
+  eventQueries: SessionEventQueries
+): Map<string, Map<string, number>> {
+  const revisions = new Map<string, Map<string, number>>();
+  const buffers = outputBuffersByQueries.get(eventQueries);
+  if (buffers === undefined) return revisions;
+  for (const buffer of buffers) {
+    for (const [attemptId, steps] of buffer.peekAllRevisions()) {
+      let existing = revisions.get(attemptId);
+      if (existing === undefined) {
+        existing = new Map<string, number>();
+        revisions.set(attemptId, existing);
+      }
+      mergeRevisions(existing, steps);
+    }
+  }
+  return revisions;
 }
 
 export function createPreparationOutputBuffer(options: {
@@ -652,6 +693,39 @@ export function createPreparationOutputBuffer(options: {
     flushEntries(all);
   }
 
+  function isLiveEntry(entry: BufferedOutputEntry): boolean {
+    return entry.dirty || now() - entry.lastUsedAt < entryTtlMs;
+  }
+
+  function peekAttemptRevisions(attemptId: string): Map<string, number> {
+    const revisions = new Map<string, number>();
+    for (const entry of entries.values()) {
+      if (entry.attemptId !== attemptId || !isLiveEntry(entry)) continue;
+      const existing = revisions.get(entry.stepId);
+      if (existing === undefined || entry.lastRevision > existing) {
+        revisions.set(entry.stepId, entry.lastRevision);
+      }
+    }
+    return revisions;
+  }
+
+  function peekAllRevisions(): Map<string, Map<string, number>> {
+    const revisions = new Map<string, Map<string, number>>();
+    for (const entry of entries.values()) {
+      if (!isLiveEntry(entry)) continue;
+      let steps = revisions.get(entry.attemptId);
+      if (steps === undefined) {
+        steps = new Map<string, number>();
+        revisions.set(entry.attemptId, steps);
+      }
+      const existing = steps.get(entry.stepId);
+      if (existing === undefined || entry.lastRevision > existing) {
+        steps.set(entry.stepId, entry.lastRevision);
+      }
+    }
+    return revisions;
+  }
+
   const buffer: PreparationOutputBuffer = {
     recordOutput,
     flush,
@@ -668,7 +742,7 @@ export function createPreparationOutputBuffer(options: {
     registered = new Set();
     outputBuffersByQueries.set(eventQueries, registered);
   }
-  registered.add({ flush, invalidateAll });
+  registered.add({ flush, invalidateAll, peekAttemptRevisions, peekAllRevisions });
   return buffer;
 }
 
@@ -952,10 +1026,15 @@ export function readPreparationAttempt(
   eventQueries: SessionEventQueries,
   attemptId: string
 ): Omit<PreparationAttempt, 'steps'> | null {
-  flushOutputBuffers(eventQueries);
   const row = eventQueries.findByEntityId(attemptEntityId(attemptId));
   const snapshot = row ? parseSnapshot(row.payload) : null;
-  return snapshot?.action === 'attempt_snapshot' ? snapshot.attempt : null;
+  if (snapshot?.action !== 'attempt_snapshot') return null;
+  const attempt = snapshot.attempt;
+  let revision = attempt.revision;
+  for (const buffered of peekBufferedStepRevisions(eventQueries, attemptId).values()) {
+    revision = Math.max(revision, buffered);
+  }
+  return revision === attempt.revision ? attempt : { ...attempt, revision };
 }
 
 function comparePreparationSteps(a: PreparationStepSnapshot, b: PreparationStepSnapshot): number {
@@ -1014,7 +1093,6 @@ export function readLatestPreparationAttemptForMessage(
  * Step output is left out: only an opened step shows it, and the stream sends it.
  */
 export function listPreparationAttempts(eventQueries: SessionEventQueries): PreparationAttempt[] {
-  flushOutputBuffers(eventQueries);
   const attempts: PreparationAttempt[] = [];
   const stepsByAttempt = new Map<string, PreparationStepSnapshot[]>();
   const outputRevisionsByAttempt = new Map<string, Record<string, number>>();
@@ -1074,15 +1152,23 @@ export function listPreparationAttempts(eventQueries: SessionEventQueries): Prep
     if (steps) steps.push(snapshot.stepSnapshot);
     else stepsByAttempt.set(entryAttemptId, [snapshot.stepSnapshot]);
   }
+  const bufferedRevisionsByAttempt = peekBufferedRevisionsByAttempt(eventQueries);
   for (const attempt of attempts) {
     const outputRevisions = outputRevisionsByAttempt.get(attempt.id);
+    const bufferedRevisions = bufferedRevisionsByAttempt.get(attempt.id);
+    if (bufferedRevisions !== undefined) {
+      for (const revision of bufferedRevisions.values()) {
+        attempt.revision = Math.max(attempt.revision, revision);
+      }
+    }
     attempt.steps = (stepsByAttempt.get(attempt.id) ?? [])
       .sort(comparePreparationSteps)
       .map(({ outputTail: _outputTail, outputTruncated: _outputTruncated, ...step }) => {
-        const outputRevision = outputRevisions?.[step.id];
-        return outputRevision === undefined
-          ? step
-          : { ...step, revision: Math.max(step.revision, outputRevision) };
+        const persistedRevision = outputRevisions?.[step.id];
+        const bufferedRevision = bufferedRevisions?.get(step.id);
+        if (persistedRevision === undefined && bufferedRevision === undefined) return step;
+        const outputRevision = Math.max(persistedRevision ?? 0, bufferedRevision ?? 0);
+        return { ...step, revision: Math.max(step.revision, outputRevision) };
       });
   }
   return attempts.sort((a, b) => a.startedAt - b.startedAt);

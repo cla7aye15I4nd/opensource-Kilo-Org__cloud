@@ -1243,8 +1243,16 @@ describe('preparation output buffering', () => {
   });
 
   it('flushes pending output before snapshot reads and lifecycle transitions', () => {
-    const eventQueries = createMemoryEventQueries();
-    const { attemptId } = seedRunningAttempt(eventQueries);
+    const base = createMemoryEventQueries();
+    const { attemptId } = seedRunningAttempt(base);
+    let upsertManyCalls = 0;
+    const eventQueries = {
+      ...base,
+      upsertMany: (paramsList: Parameters<typeof base.upsertMany>[0]) => {
+        upsertManyCalls++;
+        return base.upsertMany(paramsList);
+      },
+    } as typeof base;
     const buffer = createPreparationOutputBuffer({
       eventQueries,
       sessionId: 'sess-1',
@@ -1262,6 +1270,7 @@ describe('preparation output buffering', () => {
     });
 
     expect(readPreparationSteps(eventQueries, attemptId)[0]?.outputTail).toBe('pending output');
+    expect(upsertManyCalls).toBe(1);
 
     buffer.recordOutput({
       attemptId,
@@ -1275,6 +1284,7 @@ describe('preparation output buffering', () => {
     expect(
       getPreparationSnapshots(eventQueries).some(row => row.payload.includes('pending output more'))
     ).toBe(true);
+    expect(upsertManyCalls).toBe(2);
 
     buffer.recordOutput({
       attemptId,
@@ -1285,9 +1295,22 @@ describe('preparation output buffering', () => {
       output: ' final',
       timestamp: 6150,
     });
+    const outputRowBeforeList = eventQueries.findByEntityId(
+      `preparation/output/${attemptId}/step/phase:kilo_server`
+    );
+    const attemptRowBeforeList = eventQueries.findByEntityId(`preparation/attempt/${attemptId}`);
+    const upsertsBeforeList = upsertManyCalls;
     const attempts = listPreparationAttempts(eventQueries);
     const stepBeforeLifecycle = attempts[0]?.steps.find(step => step.id === 'phase:kilo_server');
     expect(stepBeforeLifecycle?.revision).toBe(5);
+    expect(attempts[0]?.revision).toBe(5);
+    expect(upsertManyCalls).toBe(upsertsBeforeList);
+    expect(
+      eventQueries.findByEntityId(`preparation/output/${attemptId}/step/phase:kilo_server`)
+    ).toBe(outputRowBeforeList);
+    expect(eventQueries.findByEntityId(`preparation/attempt/${attemptId}`)).toBe(
+      attemptRowBeforeList
+    );
 
     // Buffer one more chunk with no read in between: the lifecycle transition
     // itself must persist it before closing the step.
@@ -1324,6 +1347,64 @@ describe('preparation output buffering', () => {
       action: 'step_snapshot',
       stepSnapshot: { status: 'completed', outputTail: 'pending output more final pending' },
     });
+  });
+
+  it('does not persist buffered output when reading metadata', () => {
+    const base = createMemoryEventQueries();
+    const { attemptId } = seedRunningAttempt(base);
+    let upsertManyCalls = 0;
+    const batchSizes: number[] = [];
+    const eventQueries = {
+      ...base,
+      upsertMany: (paramsList: Parameters<typeof base.upsertMany>[0]) => {
+        upsertManyCalls++;
+        batchSizes.push(paramsList.length);
+        return base.upsertMany(paramsList);
+      },
+    } as typeof base;
+    const buffer = createPreparationOutputBuffer({
+      eventQueries,
+      sessionId: 'sess-1',
+      broadcast: () => {},
+      flushDelayMs: 0,
+    });
+    ['one', 'two', 'three'].forEach((output, index) =>
+      buffer.recordOutput({
+        attemptId,
+        triggerMessageId: 'msg-1',
+        step: 'kilo_server',
+        message: 'Starting Kilo output',
+        stepId: 'phase:kilo_server',
+        output,
+        timestamp: 6000 + index,
+      })
+    );
+
+    const attemptRowBefore = eventQueries.findByEntityId(`preparation/attempt/${attemptId}`);
+    const stepRowBefore = eventQueries.findByEntityId(
+      `preparation/attempt/${attemptId}/step/phase:kilo_server`
+    );
+    for (let poll = 0; poll < 5; poll++) {
+      expect(readPreparationAttempt(eventQueries, attemptId)?.revision).toBe(5);
+      const attempts = listPreparationAttempts(eventQueries);
+      expect(attempts[0]?.revision).toBe(5);
+      expect(attempts[0]?.steps.find(step => step.id === 'phase:kilo_server')?.revision).toBe(5);
+    }
+
+    expect(upsertManyCalls).toBe(0);
+    expect(
+      eventQueries.findByEntityId(`preparation/output/${attemptId}/step/phase:kilo_server`)
+    ).toBeNull();
+    expect(eventQueries.findByEntityId(`preparation/attempt/${attemptId}`)).toBe(attemptRowBefore);
+    expect(
+      eventQueries.findByEntityId(`preparation/attempt/${attemptId}/step/phase:kilo_server`)
+    ).toBe(stepRowBefore);
+
+    buffer.flush();
+    expect(upsertManyCalls).toBe(1);
+    expect(batchSizes).toEqual([2]);
+    expect(readStep(eventQueries, attemptId, 'phase:kilo_server').outputTail).toBe('onetwothree');
+    expect(readAttempt(eventQueries, attemptId).revision).toBe(5);
   });
 
   it('keys warm entry expiry to the wall clock while preserving payload timestamps', () => {
