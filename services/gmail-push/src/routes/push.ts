@@ -6,6 +6,7 @@ import {
 import { readBoundedStream } from '@kilocode/worker-utils/bounded-stream-reader';
 import { honoExecutionCtx } from '@kilocode/worker-utils/sts-sender';
 import { z } from 'zod';
+import { readBoundedJsonResponse } from '../bounded-response';
 import type { HonoContext } from '../types';
 import { verifyOidcToken } from '../auth/oidc';
 import { parseTraceContext, toQueueTraceCarrier, traceHeaders, traceLogFields } from '../trace';
@@ -114,9 +115,9 @@ pushRoute.post('/user/:userId', async c => {
         );
         gmailPushOidcEmail = null;
       } else {
-        ({ gmailPushOidcEmail } = await emailRes.json<{
+        ({ gmailPushOidcEmail } = (await readBoundedJsonResponse(emailRes)) as {
           gmailPushOidcEmail: string | null;
-        }>());
+        });
         if (!gmailPushOidcEmail) {
           // User has disconnected Gmail — acknowledge so Pub/Sub stops retrying.
           // The watch will expire on its own; no point building a retry backlog.

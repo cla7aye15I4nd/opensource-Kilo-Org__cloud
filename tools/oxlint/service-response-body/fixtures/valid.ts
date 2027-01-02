@@ -159,6 +159,92 @@ async function unDefaultedFetcherParameter(url: string, fetcher: typeof fetch): 
   return response.json();
 }
 
+async function promiseAllNonFetchObjects(): Promise<unknown> {
+  const [first, second] = await Promise.all([
+    Promise.resolve({ json: () => ({ local: true }) }),
+    { text: () => 'local' },
+  ]);
+  return { first: first.json(), second: second.text() };
+}
+
+async function promiseAllSettledNonFetchObjects(): Promise<unknown> {
+  const [first, second] = await Promise.allSettled([
+    { json: async () => ({ local: true }) },
+    Promise.resolve({ text: async () => 'local' }),
+  ]);
+  return {
+    first: first.status === 'fulfilled' ? first.value.json() : null,
+    second: second.status === 'fulfilled' ? second.value.text() : null,
+  };
+}
+
+async function promiseAllLocallyCreatedResponses(): Promise<unknown> {
+  const [first, second] = await Promise.all([Response.json({ ok: true }), new Response('ok')]);
+  return { first: await first.json(), second: await second.text() };
+}
+
+async function promiseAllSettledLocallyCreatedResponse(): Promise<unknown> {
+  const [first] = await Promise.allSettled([Response.json({ ok: true })]);
+  return first.status === 'fulfilled' ? first.value.json() : null;
+}
+
+async function promiseAllIndexMapping(url: string): Promise<unknown> {
+  const [fetched, local] = await Promise.all([fetch(url), { json: async () => ({ local: true }) }]);
+  return { status: fetched.status, local: local.json() };
+}
+
+async function promiseAllSettledIndexMapping(url: string): Promise<unknown> {
+  const results = await Promise.allSettled([fetch(url), { json: async () => ({ local: true }) }]);
+  const localResult = results[1];
+  return localResult.status === 'fulfilled' ? localResult.value.json() : null;
+}
+
+async function promiseAllSettledIndexMappingReversed(url: string): Promise<unknown> {
+  const results = await Promise.allSettled([{ json: async () => ({ local: true }) }, fetch(url)]);
+  const first = results[0];
+  return first.status === 'fulfilled' ? first.value.json() : null;
+}
+
+async function locallyShadowedPromise(url: string): Promise<unknown> {
+  const Promise = {
+    all: async (_values: readonly unknown[]) => [{ json: async () => ({ local: true }) }],
+  };
+  const [response] = await Promise.all([fetch(url)]);
+  return response.json();
+}
+
+async function promiseAllSpreadBeforeIndex(url: string): Promise<unknown> {
+  const prefix = [{ json: async () => ({ local: true }) }];
+  const [, second] = await Promise.all([...prefix, fetch(url)]);
+  return second.json();
+}
+
+async function promiseAllRestElementBinding(url: string): Promise<unknown> {
+  const [first, ...rest] = await Promise.all([fetch(url), fetch(url)]);
+  void first;
+  return (rest as { json(): Promise<unknown> }).json();
+}
+
+async function arrayPatternAssignmentLocal(): Promise<unknown> {
+  let response!: { json: () => unknown };
+  [response] = await Promise.all([{ json: () => ({ local: true }) }]);
+  return response.json();
+}
+
+async function destructuringDefaultLocal(): Promise<unknown> {
+  const [response = { json: async () => ({ local: true }) }] = await Promise.all([undefined]);
+  return response.json();
+}
+
+async function cyclicPromiseAllWithoutFetch(): Promise<unknown> {
+  let first: Response[] = [];
+  let second: Response[] = [];
+  first = await Promise.all([second[0]!]);
+  second = await Promise.all([first[0]!]);
+  const response = first[0] as unknown as { json(): Promise<unknown> };
+  return response.json();
+}
+
 async function callWorkspaceUtsGrant(_env: unknown, _ctx: unknown, _path: string, _body: unknown) {
   return { json: async () => ({ local: true }) };
 }
@@ -271,6 +357,19 @@ export {
   thenNullAndCatchOfNonFetchPromise,
   thenPassThroughOfNonFetchPromise,
   unrelatedFetchHelper,
+  promiseAllNonFetchObjects,
+  promiseAllSettledNonFetchObjects,
+  promiseAllLocallyCreatedResponses,
+  promiseAllSettledLocallyCreatedResponse,
+  promiseAllIndexMapping,
+  promiseAllSettledIndexMapping,
+  promiseAllSettledIndexMappingReversed,
+  locallyShadowedPromise,
+  promiseAllSpreadBeforeIndex,
+  promiseAllRestElementBinding,
+  arrayPatternAssignmentLocal,
+  destructuringDefaultLocal,
+  cyclicPromiseAllWithoutFetch,
   locallyDefinedCallWorkspaceUtsGrant,
   locallyDefinedWithTimeoutSignal,
   readsLocallyWrappedResponse,

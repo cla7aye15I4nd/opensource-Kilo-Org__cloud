@@ -9,6 +9,7 @@ import {
   PlatformGatewayTokenResponseSchema,
   PlatformStatusResponseSchema,
 } from '@kilocode/worker-utils';
+import { readBoundedJsonResponse } from './bounded-response';
 import { PlatformCredentialError, kiloclawPlatformCredential } from './platform-auth';
 import { parseQueueTraceContext, traceHeaders, traceLogFields, type TraceContext } from './trace';
 import type { AppEnv, GmailPushQueueMessage } from './types';
@@ -249,7 +250,7 @@ async function processMessage(
 
     let statusJson: unknown;
     try {
-      statusJson = await statusRes.json();
+      statusJson = await readBoundedJsonResponse(statusRes);
     } catch (error) {
       discardTokenResponse();
       throw error;
@@ -307,7 +308,7 @@ async function processMessage(
 
     let tokenJson: unknown;
     try {
-      tokenJson = await tokenRes.json();
+      tokenJson = await readBoundedJsonResponse(tokenRes);
     } catch {
       console.error(
         `[gmail-push] Failed to parse gateway token response for user ${userId}`,

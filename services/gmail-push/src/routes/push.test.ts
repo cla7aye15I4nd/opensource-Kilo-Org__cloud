@@ -317,6 +317,27 @@ describe('POST /push/user/:userId', () => {
     expect(mockValidateOidc).toHaveBeenCalledOnce();
   });
 
+  it('does not parse or enqueue an OIDC email response that exceeds the bounded read limit', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    mockValidateOidc.mockResolvedValue({ valid: true, email: TEST_SA_EMAIL });
+    const oversized = JSON.stringify({
+      gmailPushOidcEmail: TEST_SA_EMAIL,
+      padding: 'x'.repeat(64 * 1024),
+    });
+    const kiloFetch = () => Promise.resolve(new Response(oversized, { status: 200 }));
+    const { app, mockQueue } = createApp(kiloFetch);
+
+    const res = await app.request(`/push/user/${TEST_USER}`, {
+      method: 'POST',
+      body: JSON.stringify({ message: { data: 'dGVzdA==' } }),
+    });
+
+    expect(res.status).toBe(500);
+    expect(mockQueue.send).not.toHaveBeenCalled();
+    expect(mockValidateOidc).toHaveBeenCalledOnce();
+    error.mockRestore();
+  });
+
   it('acks oversized body without enqueuing', async () => {
     mockValidateOidc.mockResolvedValue({ valid: true, email: TEST_SA_EMAIL });
     const { app, mockQueue } = createApp();

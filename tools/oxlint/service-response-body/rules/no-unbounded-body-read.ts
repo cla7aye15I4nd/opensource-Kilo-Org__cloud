@@ -355,6 +355,14 @@ function isNullishArgument(
   return target.type === 'UnaryExpression' && target.operator === 'void';
 }
 
+function isUndefinedArgument(sourceCode: SourceCode, argument: ESTree.Expression): boolean {
+  const target = unwrap(argument);
+  if (target.type === 'Identifier' && target.name === 'undefined') {
+    return isGlobalIdentifier(sourceCode, target, 'undefined');
+  }
+  return target.type === 'UnaryExpression' && target.operator === 'void';
+}
+
 function sameFileFunctionForVariable(variable: Variable): FunctionNode | null {
   for (const definition of variable.defs) {
     if (
@@ -446,6 +454,9 @@ function isServiceBindingObject(expression: ESTree.Expression, seen: Set<ESTree.
       if (property !== null && isServiceBindingIdentifier(property)) return true;
       const object = unwrap(target.object as ESTree.Expression);
       if (object.type === 'Identifier' && (object.name === 'env' || object.name === 'bindings')) {
+        return true;
+      }
+      if (object.type === 'MemberExpression' && memberPropertyName(object) === 'env') {
         return true;
       }
       const nextSeen = new Set(seen);
@@ -638,31 +649,296 @@ function isPostWebResult(
   }
 }
 
+type PromiseCombinatorMethod = 'all' | 'allSettled';
+
+type PromiseCombinatorCall = {
+  readonly method: PromiseCombinatorMethod;
+  readonly call: ESTree.CallExpression;
+};
+
+type PromiseCombinatorElement = {
+  readonly method: PromiseCombinatorMethod;
+  readonly element: ESTree.Expression;
+};
+
+type DestructuredCombinatorSource = {
+  readonly pattern: ESTree.ArrayPattern;
+  readonly expression: ESTree.Expression;
+  readonly identifiers: ESTree.Node[];
+};
+
+type ArrayPatternBinding = {
+  readonly index: number;
+  readonly element: ESTree.Node;
+};
+
+function simpleVariableWriteExpressions(variable: Variable): ESTree.Expression[] {
+  const expressions: ESTree.Expression[] = [];
+  for (const definition of variable.defs) {
+    if (
+      definition.type === 'Variable' &&
+      definition.node.type === 'VariableDeclarator' &&
+      definition.node.id.type === 'Identifier' &&
+      definition.node.init !== null
+    ) {
+      expressions.push(definition.node.init);
+    }
+  }
+  for (const reference of variable.references) {
+    if (!reference.isWrite() || reference.init) continue;
+    const identifier = reference.identifier as ESTree.Node;
+    const parent = identifier.parent;
+    if (parent?.type === 'AssignmentExpression' && parent.left === identifier) {
+      expressions.push(parent.right);
+    }
+  }
+  return expressions;
+}
+
+function resolvePromiseCombinatorCalls(
+  sourceCode: SourceCode,
+  expression: ESTree.Expression,
+  seen: SeenSet
+): PromiseCombinatorCall[] {
+  const target = unwrap(expression);
+  if (seen.has(target)) return [];
+  const nextSeen = new Set(seen);
+  nextSeen.add(target);
+  switch (target.type) {
+    case 'AwaitExpression':
+      return resolvePromiseCombinatorCalls(sourceCode, target.argument, nextSeen);
+    case 'Identifier': {
+      const variable = resolveVariable(sourceCode, target as unknown as ESTree.IdentifierReference);
+      if (variable === null || !hasUserDefinition(variable) || nextSeen.has(variable)) return [];
+      nextSeen.add(variable);
+      const calls: PromiseCombinatorCall[] = [];
+      for (const candidate of simpleVariableWriteExpressions(variable)) {
+        calls.push(...resolvePromiseCombinatorCalls(sourceCode, candidate, nextSeen));
+      }
+      return calls;
+    }
+    case 'CallExpression': {
+      const callee = unwrap(target.callee);
+      if (callee.type !== 'MemberExpression') return [];
+      const method = memberPropertyName(callee);
+      if (method !== 'all' && method !== 'allSettled') return [];
+      if (!isGlobalIdentifier(sourceCode, callee.object as ESTree.Expression, 'Promise')) {
+        return [];
+      }
+      return [{ method, call: target }];
+    }
+    default:
+      return [];
+  }
+}
+
+function combinatorArrayElement(
+  sourceCode: SourceCode,
+  call: ESTree.CallExpression,
+  index: number,
+  patternElement?: ESTree.Node
+): ESTree.Expression | null {
+  const argument = call.arguments[0];
+  if (argument === undefined || argument.type === 'SpreadElement') return null;
+  const array = unwrap(argument);
+  if (array.type !== 'ArrayExpression') return null;
+  for (let precedingIndex = 0; precedingIndex < index; precedingIndex += 1) {
+    if (array.elements[precedingIndex]?.type === 'SpreadElement') return null;
+  }
+  const element = array.elements[index];
+  if (element?.type === 'SpreadElement') return null;
+  const fallback = patternElement?.type === 'AssignmentPattern' ? patternElement.right : null;
+  if (element === null || element === undefined) return fallback;
+  if (fallback !== null && isUndefinedArgument(sourceCode, element)) return fallback;
+  return element;
+}
+
+function patternContainsNode(root: ESTree.Node, target: ESTree.Node): boolean {
+  if (root === target) return true;
+  for (const child of childNodes(root)) {
+    if (patternContainsNode(child, target)) return true;
+  }
+  return false;
+}
+
+function arrayPatternVariableBinding(
+  pattern: ESTree.ArrayPattern,
+  identifiers: ESTree.Node[]
+): ArrayPatternBinding | null {
+  for (let index = 0; index < pattern.elements.length; index += 1) {
+    const element = pattern.elements[index];
+    if (element === null || element === undefined) continue;
+    if (element.type === 'RestElement') continue;
+    if (identifiers.some(identifier => patternContainsNode(element, identifier))) {
+      return { index, element };
+    }
+  }
+  return null;
+}
+
+function destructuredAssignmentForIdentifier(
+  identifier: ESTree.Node
+): DestructuredCombinatorSource | null {
+  let current: ESTree.Node = identifier;
+  for (;;) {
+    const parent = current.parent;
+    if (parent == null) return null;
+    if (parent.type === 'AssignmentPattern' && parent.left === current) {
+      current = parent;
+      continue;
+    }
+    if (parent.type !== 'ArrayPattern') return null;
+    const assignment = parent.parent;
+    if (assignment?.type === 'AssignmentExpression' && assignment.left === parent) {
+      return { pattern: parent, expression: assignment.right, identifiers: [identifier] };
+    }
+    return null;
+  }
+}
+
+function destructuredCombinatorSources(variable: Variable): DestructuredCombinatorSource[] {
+  const sources: DestructuredCombinatorSource[] = [];
+  for (const definition of variable.defs) {
+    if (definition.type !== 'Variable' || definition.node.type !== 'VariableDeclarator') continue;
+    const declarator = definition.node;
+    if (declarator.init === null || declarator.id.type !== 'ArrayPattern') continue;
+    sources.push({
+      pattern: declarator.id,
+      expression: declarator.init,
+      identifiers: variable.identifiers as ESTree.Node[],
+    });
+  }
+  for (const reference of variable.references) {
+    if (!reference.isWrite() || reference.init) continue;
+    const identifier = reference.identifier as ESTree.Node;
+    const source = destructuredAssignmentForIdentifier(identifier);
+    if (source !== null) sources.push(source);
+  }
+  return sources;
+}
+
+function destructuredCombinatorElements(
+  sourceCode: SourceCode,
+  variable: Variable,
+  seen: SeenSet
+): PromiseCombinatorElement[] {
+  const elements: PromiseCombinatorElement[] = [];
+  for (const source of destructuredCombinatorSources(variable)) {
+    const binding = arrayPatternVariableBinding(source.pattern, source.identifiers);
+    if (binding === null) continue;
+    const combinators = resolvePromiseCombinatorCalls(sourceCode, source.expression, seen);
+    for (const combinator of combinators) {
+      const element = combinatorArrayElement(
+        sourceCode,
+        combinator.call,
+        binding.index,
+        binding.element
+      );
+      if (element !== null) elements.push({ method: combinator.method, element });
+    }
+  }
+  return elements;
+}
+
+function combinatorElementAccess(
+  sourceCode: SourceCode,
+  expression: ESTree.Expression,
+  seen: SeenSet
+): PromiseCombinatorElement[] {
+  const target = unwrap(expression);
+  if (seen.has(target)) return [];
+  const nextSeen = new Set(seen);
+  nextSeen.add(target);
+  switch (target.type) {
+    case 'Identifier': {
+      const variable = resolveVariable(sourceCode, target as unknown as ESTree.IdentifierReference);
+      if (variable === null || !hasUserDefinition(variable) || nextSeen.has(variable)) return [];
+      nextSeen.add(variable);
+      const elements = destructuredCombinatorElements(sourceCode, variable, nextSeen);
+      for (const candidate of simpleVariableWriteExpressions(variable)) {
+        elements.push(...combinatorElementAccess(sourceCode, candidate, nextSeen));
+      }
+      return elements;
+    }
+    case 'MemberExpression': {
+      if (!target.computed) return [];
+      const property = unwrap(target.property as ESTree.Expression);
+      if (property.type !== 'Literal' || typeof property.value !== 'number') return [];
+      const index = property.value;
+      if (!Number.isInteger(index) || index < 0) return [];
+      const combinators = resolvePromiseCombinatorCalls(
+        sourceCode,
+        target.object as ESTree.Expression,
+        nextSeen
+      );
+      const elements: PromiseCombinatorElement[] = [];
+      for (const combinator of combinators) {
+        const element = combinatorArrayElement(sourceCode, combinator.call, index);
+        if (element !== null) elements.push({ method: combinator.method, element });
+      }
+      return elements;
+    }
+    default:
+      return [];
+  }
+}
+
 function isFetchResponse(
   sourceCode: SourceCode,
   expression: ESTree.Expression,
   seen: SeenSet = new Set()
 ): boolean {
   const target = unwrap(expression);
+  if (seen.has(target)) return false;
+  const nextSeen = new Set(seen);
+  nextSeen.add(target);
   switch (target.type) {
     case 'Identifier': {
       const variable = resolveVariable(sourceCode, target as unknown as ESTree.IdentifierReference);
-      if (variable === null || !hasUserDefinition(variable) || seen.has(variable)) return false;
-      const nextSeen = new Set(seen);
+      if (variable === null || !hasUserDefinition(variable) || nextSeen.has(variable)) return false;
       nextSeen.add(variable);
       if (thenCallbackParameterIsFetchResponse(sourceCode, variable, nextSeen)) return true;
+      const destructuredElements = destructuredCombinatorElements(sourceCode, variable, nextSeen);
+      if (
+        destructuredElements.some(
+          destructured =>
+            destructured.method === 'all' &&
+            isFetchResponse(sourceCode, destructured.element, nextSeen)
+        )
+      ) {
+        return true;
+      }
       return variableWriteExpressions(variable).some(candidate =>
         isFetchResponse(sourceCode, candidate, nextSeen)
       );
     }
     case 'AwaitExpression':
-      return isFetchResponse(sourceCode, target.argument, seen);
+      return isFetchResponse(sourceCode, target.argument, nextSeen);
     case 'MemberExpression': {
-      if (memberPropertyName(target) !== 'response') return false;
-      const object = target.object as ESTree.Expression;
-      return (
-        isPostWebResult(sourceCode, object, seen) ||
-        isResponseWrapperResult(sourceCode, object, seen)
+      const property = memberPropertyName(target);
+      if (property === 'response') {
+        const object = target.object as ESTree.Expression;
+        return (
+          isPostWebResult(sourceCode, object, nextSeen) ||
+          isResponseWrapperResult(sourceCode, object, seen)
+        );
+      }
+      if (property === 'value') {
+        const settledElements = combinatorElementAccess(
+          sourceCode,
+          target.object as ESTree.Expression,
+          seen
+        );
+        return settledElements.some(
+          settled =>
+            settled.method === 'allSettled' &&
+            isFetchResponse(sourceCode, settled.element, nextSeen)
+        );
+      }
+      const indexedElements = combinatorElementAccess(sourceCode, target, seen);
+      return indexedElements.some(
+        indexed =>
+          indexed.method === 'all' && isFetchResponse(sourceCode, indexed.element, nextSeen)
       );
     }
     case 'CallExpression': {
@@ -680,45 +956,47 @@ function isFetchResponse(
         });
       }
       const helper = calleeSameFileFunction(sourceCode, target.callee);
-      if (helper !== null && functionReturnsFetchResponse(sourceCode, helper, seen)) return true;
+      if (helper !== null && functionReturnsFetchResponse(sourceCode, helper, nextSeen)) {
+        return true;
+      }
       const callee = unwrap(target.callee);
       if (callee.type !== 'MemberExpression') return false;
       const method = memberPropertyName(callee);
       if (method === 'clone' || method === 'finally' || method === 'catch') {
-        return isFetchResponse(sourceCode, callee.object as ESTree.Expression, seen);
+        return isFetchResponse(sourceCode, callee.object as ESTree.Expression, nextSeen);
       }
       if (method === 'then') {
         const objectIsResponse = isFetchResponse(
           sourceCode,
           callee.object as ESTree.Expression,
-          seen
+          nextSeen
         );
         const callback = target.arguments[0];
         if (isNullishArgument(sourceCode, callback)) return objectIsResponse;
         return (
           callback !== undefined &&
-          callbackReturnsFetchResponse(sourceCode, callback, seen, objectIsResponse)
+          callbackReturnsFetchResponse(sourceCode, callback, nextSeen, objectIsResponse)
         );
       }
       return false;
     }
     case 'LogicalExpression':
-      if (target.operator === '&&') return isFetchResponse(sourceCode, target.right, seen);
+      if (target.operator === '&&') return isFetchResponse(sourceCode, target.right, nextSeen);
       return (
-        isFetchResponse(sourceCode, target.left, seen) ||
-        isFetchResponse(sourceCode, target.right, seen)
+        isFetchResponse(sourceCode, target.left, nextSeen) ||
+        isFetchResponse(sourceCode, target.right, nextSeen)
       );
     case 'ConditionalExpression':
       return (
-        isFetchResponse(sourceCode, target.consequent, seen) ||
-        isFetchResponse(sourceCode, target.alternate, seen)
+        isFetchResponse(sourceCode, target.consequent, nextSeen) ||
+        isFetchResponse(sourceCode, target.alternate, nextSeen)
       );
     case 'SequenceExpression': {
       const last = target.expressions[target.expressions.length - 1];
-      return last !== undefined && isFetchResponse(sourceCode, last, seen);
+      return last !== undefined && isFetchResponse(sourceCode, last, nextSeen);
     }
     case 'AssignmentExpression':
-      return isFetchResponse(sourceCode, target.right, seen);
+      return isFetchResponse(sourceCode, target.right, nextSeen);
     default:
       return false;
   }
