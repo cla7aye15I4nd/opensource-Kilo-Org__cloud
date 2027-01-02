@@ -1,10 +1,15 @@
 import type { SnapshotFileDiff } from '@kilocode/sdk/v2';
 import {
   MAX_WORKTREE_SNAPSHOT_BYTES,
+  isValidatedWorktreeSnapshotCapture,
   jsonStringUtf8ByteLength,
-  jsonUtf8ByteLength,
+  markValidatedWorktreeSnapshotCapture,
+  primeWorktreeFileRecordMetrics,
   worktreeChangesGuardedBaseRef,
+  worktreeFileRecordJsonByteLength,
+  worktreeRecoveryJsonByteLength,
   worktreeSnapshotCaptureSchema,
+  worktreeSummaryJsonByteLength,
   type SessionGitSummaryPayload,
   type WorktreeFileRecord,
   type WorktreeSnapshotCapture,
@@ -38,9 +43,9 @@ const RECOVERY_FIELD_BYTES = 12;
 function captureShellBytes(
   capture: Pick<WorktreeSnapshotCapture, 'summary' | 'files' | 'recovery'>
 ): number {
-  let bytes = CAPTURE_SHELL_BYTES + jsonUtf8ByteLength(capture.summary);
+  let bytes = CAPTURE_SHELL_BYTES + worktreeSummaryJsonByteLength(capture.summary);
   if (capture.recovery !== undefined) {
-    bytes += RECOVERY_FIELD_BYTES + jsonUtf8ByteLength(capture.recovery);
+    bytes += RECOVERY_FIELD_BYTES + worktreeRecoveryJsonByteLength(capture.recovery);
   }
   if (capture.files.length > 1) bytes += capture.files.length - 1;
   return bytes;
@@ -74,12 +79,36 @@ type BudgetActiveRecord = {
   placeholder: WorktreeFileRecord;
 };
 
+const MAX_CAPTURE_CONCURRENCY = 4;
+
+/** A capture that failed schema validation at the capture boundary. */
+export class WorktreeSnapshotCaptureValidationError extends Error {
+  constructor() {
+    super('Invalid worktree snapshot capture');
+    this.name = 'WorktreeSnapshotCaptureValidationError';
+  }
+}
+
+function validatedRootCapture(input: unknown): WorktreeSnapshotCapture {
+  if (isValidatedWorktreeSnapshotCapture(input)) return input;
+  const parsed = worktreeSnapshotCaptureSchema.safeParse(input);
+  if (!parsed.success) throw new WorktreeSnapshotCaptureValidationError();
+  return parsed.data;
+}
+
 /** Captures every root of a V2 route, each against its own base. One failing root fails the capture. */
 export async function captureRootSnapshots(input: {
   roots: readonly RouteRoot[];
   revision: number;
   capture: CaptureRoot;
 }): Promise<GroupedWorktreeSnapshot> {
+  const roots: Array<RouteRoot & { repoFullName: string }> = [];
+  for (const root of input.roots) {
+    if (!isEnvironmentRoot(root)) {
+      throw new Error('A multi-repository route names every repository');
+    }
+    roots.push(root);
+  }
   const groups: Array<{
     directory: string;
     repoFullName: string;
@@ -89,16 +118,13 @@ export async function captureRootSnapshots(input: {
   }> = [];
   const active: BudgetActiveRecord[] = [];
   const limit = MAX_WORKTREE_SNAPSHOT_BYTES;
-  let currentTotal = GROUPED_ENVELOPE_BYTES;
-  for (const root of input.roots) {
-    if (!isEnvironmentRoot(root)) {
-      throw new Error('A multi-repository route names every repository');
-    }
-    const baseRef = rootBaseRef(root);
-    const capture = await input.capture(root.directory, {
-      revision: input.revision,
-      ...(baseRef === undefined ? {} : { baseRef }),
-    });
+  const omittedTotal = GROUPED_ENVELOPE_BYTES;
+  let currentTotal = omittedTotal;
+
+  function addRoot(
+    root: RouteRoot & { repoFullName: string },
+    capture: WorktreeSnapshotCapture
+  ): void {
     const files = capture.files;
     const placeholders = new Array<WorktreeFileRecord>(files.length);
     const placeholderBytes = new Array<number>(files.length);
@@ -107,7 +133,8 @@ export async function captureRootSnapshots(input: {
       const record = files[index];
       const placeholder = omittedRecord(record.revision, record, 'budget_exhausted');
       placeholders[index] = placeholder;
-      const bytes = jsonUtf8ByteLength(placeholder);
+      primeWorktreeFileRecordMetrics(placeholder);
+      const bytes = worktreeFileRecordJsonByteLength(placeholder);
       placeholderBytes[index] = bytes;
       placeholderTotal += bytes;
     }
@@ -133,7 +160,7 @@ export async function captureRootSnapshots(input: {
       const placeholderSize = placeholderBytes[index];
       const remainingRecordBytes = limit - currentTotal + placeholderSize;
       if (rawRecordPayloadLowerBound(record) > remainingRecordBytes) continue;
-      const recordBytes = jsonUtf8ByteLength(record);
+      const recordBytes = worktreeFileRecordJsonByteLength(record);
       const nextTotal = currentTotal - placeholderSize + recordBytes;
       if (nextTotal > limit) continue;
       groups[groupIndex].files[index] = record;
@@ -149,17 +176,118 @@ export async function captureRootSnapshots(input: {
       }
     }
   }
-  return {
-    repositories: groups.map(group => ({
-      directory: group.directory,
-      repoFullName: group.repoFullName,
-      capture: {
-        summary: group.summary,
-        files: group.files,
-        ...(group.recovery === undefined ? {} : { recovery: group.recovery }),
-      },
-    })),
-  };
+
+  const total = roots.length;
+  const ready = new Map<number, WorktreeSnapshotCapture>();
+  let nextToStart = 0;
+  let nextToProcess = 0;
+  let inFlight = 0;
+  let failureIndex = total;
+  let failure: unknown;
+
+  return await new Promise<GroupedWorktreeSnapshot>((resolve, reject) => {
+    let finished = false;
+    const hasFailed = () => failureIndex < total;
+
+    function finishIfDone(): void {
+      if (finished) return;
+      if (hasFailed()) {
+        if (inFlight === 0) {
+          finished = true;
+          reject(failure);
+        }
+        return;
+      }
+      if (nextToProcess === total) {
+        finished = true;
+        resolve({
+          repositories: groups.map(group => ({
+            directory: group.directory,
+            repoFullName: group.repoFullName,
+            capture: markValidatedWorktreeSnapshotCapture({
+              summary: group.summary,
+              files: group.files,
+              ...(group.recovery === undefined ? {} : { recovery: group.recovery }),
+            }),
+          })),
+        });
+      }
+    }
+
+    function fail(index: number, error: unknown): void {
+      if (index >= failureIndex) return;
+      failureIndex = index;
+      failure = error;
+      for (const pendingIndex of ready.keys()) {
+        if (pendingIndex >= failureIndex) ready.delete(pendingIndex);
+      }
+    }
+
+    function start(index: number): void {
+      const root = roots[index];
+      if (root === undefined) return;
+      const baseRef = rootBaseRef(root);
+      let pending: Promise<WorktreeSnapshotCapture>;
+      inFlight += 1;
+      try {
+        pending = input.capture(root.directory, {
+          revision: input.revision,
+          ...(baseRef === undefined ? {} : { baseRef }),
+        });
+      } catch (error) {
+        inFlight -= 1;
+        fail(index, error);
+        return;
+      }
+      Promise.resolve(pending).then(
+        capture => {
+          inFlight -= 1;
+          if ((!hasFailed() || index < failureIndex) && !finished) {
+            ready.set(index, capture);
+            pump();
+          } else {
+            finishIfDone();
+          }
+        },
+        error => {
+          inFlight -= 1;
+          fail(index, error);
+          pump();
+        }
+      );
+    }
+
+    function pump(): void {
+      while (
+        nextToProcess < total &&
+        ready.has(nextToProcess) &&
+        (!hasFailed() || nextToProcess < failureIndex)
+      ) {
+        const index = nextToProcess;
+        const captured = ready.get(index);
+        ready.delete(index);
+        try {
+          const validated = validatedRootCapture(captured);
+          const root = roots[index];
+          if (!hasFailed() && root !== undefined) addRoot(root, validated);
+        } catch (error) {
+          fail(index, error);
+        }
+        nextToProcess += 1;
+      }
+      while (
+        !hasFailed() &&
+        nextToStart < total &&
+        nextToStart - nextToProcess < MAX_CAPTURE_CONCURRENCY
+      ) {
+        start(nextToStart);
+        nextToStart += 1;
+      }
+      finishIfDone();
+    }
+
+    pump();
+  });
 }
 
 /**
@@ -171,7 +299,9 @@ export function snapshotFileDiffs(
   capture: WorktreeSnapshotCapture,
   prefix: string
 ): SnapshotFileDiff[] {
-  const snapshot = worktreeSnapshotCaptureSchema.parse(capture);
+  const snapshot = isValidatedWorktreeSnapshotCapture(capture)
+    ? capture
+    : worktreeSnapshotCaptureSchema.parse(capture);
   if (snapshot.summary.truncated) throw new WorktreeFileCaptureError('too_large');
   const records = new Map(snapshot.files.map(file => [file.path, file]));
   return snapshot.summary.files.map((file): SnapshotFileDiff => {

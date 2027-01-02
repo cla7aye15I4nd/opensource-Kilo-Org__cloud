@@ -305,6 +305,94 @@ describe('control-plane wrapper worktree changes', () => {
     ]);
   });
 
+  it('validates a grouped capture once and reuses its record measurements', async () => {
+    const patchLength = 40_000;
+    const snapshotFor = (): WorktreeSnapshotCapture => {
+      const patch = `diff --git a/file.txt b/file.txt\n+${'x'.repeat(patchLength)}\n`;
+      return {
+        summary: {
+          ...SUMMARY,
+          files: [
+            {
+              path: 'file.txt',
+              status: 'added',
+              additions: 1,
+              deletions: 0,
+              tracked: true,
+              binary: false,
+              countsComplete: true,
+            },
+          ],
+        },
+        files: [
+          {
+            schemaVersion: 1,
+            revision: 1,
+            path: 'file.txt',
+            diff: { status: 'available', patch },
+            content: { status: 'unavailable', reason: 'budget_exhausted' },
+          },
+        ],
+      };
+    };
+    const roots = [
+      { directory: '/workspace/a', repoFullName: 'acme/a', requestedBranch: undefined },
+      { directory: '/workspace/b', repoFullName: 'acme/b', requestedBranch: undefined },
+    ];
+    const { adapter, frames } = harness({
+      roots: () => roots,
+      captureSnapshot: async () => snapshotFor(),
+    });
+    const originalCharCodeAt = String.prototype.charCodeAt;
+    let calls = 0;
+    String.prototype.charCodeAt = function (this: string, index: number) {
+      calls += 1;
+      return originalCharCodeAt.call(this, index);
+    } as typeof String.prototype.charCodeAt;
+    try {
+      await adapter.handle({
+        type: 'worktree.snapshot',
+        requestId: 'req-grouped-work',
+        session: { ...session, directory: '/workspace' },
+        payload: { revision: 1 },
+      });
+    } finally {
+      String.prototype.charCodeAt = originalCharCodeAt;
+    }
+    expect(frames[0]).toMatchObject({ type: 'worktree.result', ok: true });
+    const result = frames[0];
+    if (result?.type !== 'worktree.result' || !result.ok) return;
+    expect(result.result).toMatchObject({ repositories: [{}, {}] });
+    const payloadLength =
+      (patchLength + 'diff --git a/file.txt b/file.txt\n+'.length + 1) * roots.length;
+    expect(calls).toBeGreaterThanOrEqual(payloadLength);
+    expect(calls).toBeLessThanOrEqual(payloadLength + 5_000);
+  });
+
+  it('reports an invalid injected grouped capture as a protocol error', async () => {
+    const { adapter, frames } = harness({
+      roots: () => [
+        { directory: '/workspace/a', repoFullName: 'acme/a', requestedBranch: undefined },
+      ],
+      captureSnapshot: async () =>
+        ({ ...SNAPSHOT, extra: true }) as unknown as WorktreeSnapshotCapture,
+    });
+    await adapter.handle({
+      type: 'worktree.snapshot',
+      requestId: 'req-grouped-invalid',
+      session: { ...session, directory: '/workspace' },
+      payload: { revision: 1 },
+    });
+    expect(frames).toEqual([
+      {
+        type: 'worktree.result',
+        requestId: 'req-grouped-invalid',
+        ok: false,
+        error: { code: 'protocol_error', message: 'Invalid worktree result', retryable: false },
+      },
+    ]);
+  });
+
   it('forwards workload identity into worktree capture environments', async () => {
     const workload = {
       uid: 10001,

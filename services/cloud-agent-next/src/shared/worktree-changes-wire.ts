@@ -335,6 +335,56 @@ function fileRecordMetricsMatch(file: PublicWorktreeFileRecord, metrics: FileRec
   );
 }
 
+function computeFileRecordMetrics(file: PublicWorktreeFileRecord): {
+  metrics: FileRecordMetrics;
+  patchBytes?: StringWorkMeasurement;
+  textBytes?: StringWorkMeasurement;
+} {
+  const pathJsonBytes = jsonStringUtf8ByteLength(file.path);
+  const patchBytes =
+    file.diff.status === 'available' ? measureStringWork(file.diff.patch) : undefined;
+  const textBytes =
+    file.content.status === 'available' ? measureStringWork(file.content.text) : undefined;
+  const diffReason = file.diff.status === 'omitted' ? file.diff.reason : undefined;
+  const contentReason = file.content.status === 'unavailable' ? file.content.reason : undefined;
+  const contentSource = file.content.status === 'available' ? file.content.source : undefined;
+  const diffBytes =
+    patchBytes === undefined ? 30 + (diffReason?.length ?? 0) + 2 : 33 + patchBytes.jsonBytes;
+  const contentBytes =
+    textBytes === undefined || contentSource === undefined
+      ? 34 + (contentReason?.length ?? 0) + 2
+      : 42 + contentSource.length + 2 + textBytes.jsonBytes;
+  const scopeBytes = file.scope === undefined ? 0 : 9 + file.scope.length + 2;
+  return {
+    metrics: {
+      schemaVersion: file.schemaVersion,
+      revision: file.revision,
+      path: file.path,
+      scope: file.scope,
+      diffStatus: file.diff.status,
+      ...(file.diff.status === 'available'
+        ? { patch: file.diff.patch }
+        : { diffReason: file.diff.reason }),
+      contentStatus: file.content.status,
+      ...(file.content.status === 'available'
+        ? { source: file.content.source, text: file.content.text }
+        : { contentReason: file.content.reason }),
+      pathJsonBytes,
+      jsonBytes:
+        58 + scopeBytes + String(file.revision).length + pathJsonBytes + diffBytes + contentBytes,
+    },
+    ...(patchBytes === undefined ? {} : { patchBytes }),
+    ...(textBytes === undefined ? {} : { textBytes }),
+  };
+}
+
+/** Measures a valid record once and stores its size for later budget checks. */
+export function primeWorktreeFileRecordMetrics(file: PublicWorktreeFileRecord): void {
+  const cached = fileRecordMetrics.get(file);
+  if (cached !== undefined && fileRecordMetricsMatch(file, cached)) return;
+  fileRecordMetrics.set(file, computeFileRecordMetrics(file).metrics);
+}
+
 /** Exact compact JSON byte length of a worktree file record, optionally at another path. */
 export function worktreeFileRecordJsonByteLength(
   file: PublicWorktreeFileRecord,
@@ -439,6 +489,11 @@ export function worktreeRecoveryFilePatchJsonByteLength(
   file: PublicWorktreeRecovery['files'][number]
 ): number | undefined {
   return measureRecoveryFileMetrics(file).patchJsonBytes;
+}
+
+/** Exact compact JSON byte length of a net recovery payload. */
+export function worktreeRecoveryJsonByteLength(recovery: PublicWorktreeRecovery): number {
+  return recoveryJsonByteLength(recovery);
 }
 
 function recoveryJsonByteLength(recovery: PublicWorktreeRecovery): number {
@@ -561,6 +616,11 @@ const sessionGitSummaryResultBaseSchema = z
     'Worktree summary identities must be unique'
   ) satisfies z.ZodType<WorktreeChangesCapture>;
 
+/** Exact compact JSON byte length of a worktree summary. */
+export function worktreeSummaryJsonByteLength(capture: WorktreeChangesCapture): number {
+  return summaryCaptureJsonByteLength(capture);
+}
+
 function summaryCaptureJsonByteLength(capture: WorktreeChangesCapture): number {
   let allCached = true;
   let filesBytes = 0;
@@ -626,38 +686,8 @@ const worktreeFileRecordStructureSchema = z
 
 const worktreeFileRecordBaseSchema = worktreeFileRecordStructureSchema.superRefine(
   (file, context) => {
-    const pathJsonBytes = jsonStringUtf8ByteLength(file.path);
-    const patchBytes =
-      file.diff.status === 'available' ? measureStringWork(file.diff.patch) : undefined;
-    const textBytes =
-      file.content.status === 'available' ? measureStringWork(file.content.text) : undefined;
-    const diffReason = file.diff.status === 'omitted' ? file.diff.reason : undefined;
-    const contentReason = file.content.status === 'unavailable' ? file.content.reason : undefined;
-    const contentSource = file.content.status === 'available' ? file.content.source : undefined;
-    const diffBytes =
-      patchBytes === undefined ? 30 + (diffReason?.length ?? 0) + 2 : 33 + patchBytes.jsonBytes;
-    const contentBytes =
-      textBytes === undefined || contentSource === undefined
-        ? 34 + (contentReason?.length ?? 0) + 2
-        : 42 + contentSource.length + 2 + textBytes.jsonBytes;
-    const scopeBytes = file.scope === undefined ? 0 : 9 + file.scope.length + 2;
-    fileRecordMetrics.set(file, {
-      schemaVersion: file.schemaVersion,
-      revision: file.revision,
-      path: file.path,
-      scope: file.scope,
-      diffStatus: file.diff.status,
-      ...(file.diff.status === 'available'
-        ? { patch: file.diff.patch }
-        : { diffReason: file.diff.reason }),
-      contentStatus: file.content.status,
-      ...(file.content.status === 'available'
-        ? { source: file.content.source, text: file.content.text }
-        : { contentReason: file.content.reason }),
-      pathJsonBytes,
-      jsonBytes:
-        58 + scopeBytes + String(file.revision).length + pathJsonBytes + diffBytes + contentBytes,
-    });
+    const { metrics, patchBytes, textBytes } = computeFileRecordMetrics(file);
+    fileRecordMetrics.set(file, metrics);
     if (patchBytes !== undefined && patchBytes.lines > MAX_WORKTREE_PATCH_LINES) {
       context.addIssue({
         code: z.ZodIssueCode.custom,
@@ -738,10 +768,30 @@ const worktreeSnapshotCaptureBaseSchema = z
 
 export { worktreeSnapshotCaptureBaseSchema };
 
-export const worktreeSnapshotCaptureSchema = worktreeSnapshotCaptureBaseSchema.refine(
-  capture => worktreeSnapshotCaptureByteLength(capture) !== null,
-  'Worktree snapshot exceeds the size limit'
-) satisfies z.ZodType<PublicWorktreeSnapshotCapture>;
+const validatedWorktreeSnapshotCaptures = new WeakSet<object>();
+
+/** Whether a snapshot has already crossed its full validation boundary. */
+export function isValidatedWorktreeSnapshotCapture(
+  value: unknown
+): value is WorktreeSnapshotCapture {
+  return (
+    typeof value === 'object' && value !== null && validatedWorktreeSnapshotCaptures.has(value)
+  );
+}
+
+/** Marks a snapshot whose records were all validated and measured. */
+export function markValidatedWorktreeSnapshotCapture<T extends WorktreeSnapshotCapture>(
+  capture: T
+): T {
+  validatedWorktreeSnapshotCaptures.add(capture);
+  return capture;
+}
+
+export const worktreeSnapshotCaptureSchema = worktreeSnapshotCaptureBaseSchema.refine(capture => {
+  if (worktreeSnapshotCaptureByteLength(capture) === null) return false;
+  validatedWorktreeSnapshotCaptures.add(capture);
+  return true;
+}, 'Worktree snapshot exceeds the size limit') satisfies z.ZodType<PublicWorktreeSnapshotCapture>;
 
 export const sessionGitSnapshotPayloadSchema = sessionGitSummaryPayloadSchema;
 export const sessionGitSnapshotResultSchema = worktreeSnapshotCaptureSchema;

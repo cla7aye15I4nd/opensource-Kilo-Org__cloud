@@ -524,6 +524,72 @@ describe('control-plane native reads', () => {
     expect(emitted[0]).toMatchObject({ type: 'kilo.result', ok: false });
   });
 
+  it('validates each grouped native diff capture once and reuses its measurements', async () => {
+    const patchLength = 40_000;
+    const captureFor = (): WorktreeSnapshotCapture => {
+      const patch = `diff --git a/file.txt b/file.txt\n+${'x'.repeat(patchLength)}\n`;
+      return {
+        summary: {
+          revision: 1,
+          comparison: {
+            baseRef: 'refs/remotes/origin/main',
+            mergeBase: 'a'.repeat(40),
+            head: 'b'.repeat(40),
+          },
+          files: [
+            {
+              path: 'file.txt',
+              status: 'modified',
+              additions: 1,
+              deletions: 0,
+              tracked: true,
+              binary: false,
+              countsComplete: true,
+            },
+          ],
+          truncated: false,
+        },
+        files: [
+          {
+            schemaVersion: 1,
+            revision: 1,
+            path: 'file.txt',
+            diff: { status: 'available', patch },
+            content: { status: 'unavailable', reason: 'budget_exhausted' },
+          },
+        ],
+      };
+    };
+    const roots = [
+      { directory: join(DIRECTORY, 'a'), repoFullName: 'acme/a', requestedBranch: undefined },
+      { directory: join(DIRECTORY, 'b'), repoFullName: 'acme/b', requestedBranch: undefined },
+    ];
+    const { emitted, handler } = harness(client(), true, DIRECTORY, {
+      preparedRoute: () => ({ runtimeKey: 'runtime_1', directory: DIRECTORY, roots }),
+      captureSnapshot: async () => captureFor(),
+    });
+    const originalCharCodeAt = String.prototype.charCodeAt;
+    let calls = 0;
+    String.prototype.charCodeAt = function (this: string, index: number) {
+      calls += 1;
+      return originalCharCodeAt.call(this, index);
+    } as typeof String.prototype.charCodeAt;
+    try {
+      await handler.handle(frame({ name: 'session.diff' }));
+    } finally {
+      String.prototype.charCodeAt = originalCharCodeAt;
+    }
+    const result = emitted[0];
+    if (result?.type !== 'kilo.result' || !result.ok || !Array.isArray(result.result)) {
+      throw new Error(`Expected a diff array: ${JSON.stringify(result)}`);
+    }
+    expect(result.result).toHaveLength(2);
+    const payloadLength =
+      (patchLength + 'diff --git a/file.txt b/file.txt\n+'.length + 1) * roots.length;
+    expect(calls).toBeGreaterThanOrEqual(payloadLength);
+    expect(calls).toBeLessThanOrEqual(payloadLength + 5_000);
+  });
+
   it('bounds a message window to the requested limit', async () => {
     const messages = Array.from({ length: 5 }, (_, index) => ({ info: { id: `m${index}` } }));
     const nativeClient = client({

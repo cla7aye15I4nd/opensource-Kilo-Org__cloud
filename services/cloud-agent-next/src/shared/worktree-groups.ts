@@ -11,6 +11,7 @@ import {
   worktreeFileRecordJsonByteLength,
   worktreeRecoveryFileJsonByteLength,
   worktreeRecoveryFilePatchJsonByteLength,
+  isValidatedWorktreeSnapshotCapture,
   worktreeSnapshotCaptureBaseSchema,
   worktreeSnapshotCaptureByteLength,
   worktreeSnapshotCaptureSchema,
@@ -28,15 +29,19 @@ import { pathBelowCwd, rootPathPrefix } from './environment-workspace.js';
  */
 export const MAX_WORKTREE_REPOSITORIES = 100;
 
+const groupedRepositoryMetadata = {
+  /** The git root of the repository, an absolute path inside the route directory. */
+  directory: z.string().min(1).max(1024),
+  repoFullName: z.string().min(1).max(500),
+};
+
 export const groupedWorktreeSnapshotSchema = z
   .object({
     repositories: z
       .array(
         z
           .object({
-            /** The git root of the repository, an absolute path inside the route directory. */
-            directory: z.string().min(1).max(1024),
-            repoFullName: z.string().min(1).max(500),
+            ...groupedRepositoryMetadata,
             capture: worktreeSnapshotCaptureBaseSchema,
           })
           .strict()
@@ -49,6 +54,33 @@ export const groupedWorktreeSnapshotSchema = z
     grouped => groupedWorktreeSnapshotByteLength(grouped) !== null,
     'Worktree snapshots exceed the size limit'
   );
+
+/**
+ * The grouped result after each capture already crossed its validation
+ * boundary. Repository metadata and the aggregate budget still apply.
+ */
+export const groupedWorktreeSnapshotResultSchema = z
+  .object({
+    repositories: z
+      .array(
+        z
+          .object({
+            ...groupedRepositoryMetadata,
+            capture: z.custom<WorktreeSnapshotCapture>(
+              value => isValidatedWorktreeSnapshotCapture(value),
+              'Invalid worktree capture'
+            ),
+          })
+          .strict()
+      )
+      .min(1)
+      .max(MAX_WORKTREE_REPOSITORIES),
+  })
+  .strict()
+  .refine(
+    grouped => groupedWorktreeSnapshotByteLength(grouped) !== null,
+    'Worktree snapshots exceed the size limit'
+  ) satisfies z.ZodType<GroupedWorktreeSnapshot>;
 
 export type GroupedWorktreeSnapshot = z.infer<typeof groupedWorktreeSnapshotSchema>;
 
