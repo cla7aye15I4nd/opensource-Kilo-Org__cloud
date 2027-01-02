@@ -8,6 +8,7 @@ import {
   readlink,
   rename,
   rm,
+  stat,
   symlink,
   writeFile,
 } from 'node:fs/promises';
@@ -51,6 +52,9 @@ export { DEFAULT_READY_FILE, DEFAULT_STATE_DIR };
 
 export const DEFAULT_KEYS_FILE = '/opt/kilo/proxy/release-keys.json';
 export const DEFAULT_SYNTAX_CHECK_TIMEOUT_MS = DEFAULT_COMMAND_TIMEOUT_MS;
+export const DEFAULT_UPDATE_POLL_INTERVAL_MS = 60_000;
+export const DEFAULT_VERIFICATION_CACHE_TTL_MS = 5 * 60_000;
+export const DEFAULT_KEYS_CACHE_TTL_MS = 5 * 60_000;
 const DEFAULT_SYNTAX_CHECK_COMMAND = '/usr/local/bin/node';
 
 export interface CheckProxySyntaxOptions extends CommandOptions {
@@ -138,6 +142,85 @@ export interface ProxyUpdaterDeps {
   now?: () => number;
   readyTimeoutMs?: number;
   signal?: AbortSignal;
+  verificationCache?: ProxyVerificationCache;
+}
+
+type UpToDateResult = Extract<ProxyUpdateResult, { status: 'up_to_date' }>;
+
+/** A single verified-release entry bounded by TTL and invalidated on any observable change. */
+export interface ProxyVerificationCache {
+  entry?: {
+    rawReleaseParameter: string;
+    keysFingerprint: string;
+    currentTarget: string;
+    scriptStat: string;
+    expiresAt: number;
+    result: UpToDateResult;
+  };
+}
+
+export function createProxyVerificationCache(): ProxyVerificationCache {
+  return {};
+}
+
+function clearProxyVerificationCache(cache: ProxyVerificationCache | undefined) {
+  if (cache) delete cache.entry;
+}
+
+function releaseKeysFingerprint(keys: ReleaseKeySet): string {
+  return Object.keys(keys)
+    .sort()
+    .map(keyId => `${keyId}\0${keys[keyId]}`)
+    .join('\0');
+}
+
+function fileStatKey(stat: {
+  ino: number;
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+}): string {
+  return `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+}
+
+async function readPathStatKey(path: string): Promise<string | undefined> {
+  try {
+    const info = await stat(path);
+    return info.isFile() ? fileStatKey(info) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function readStackProxyStatKey(currentLink: string): Promise<string | undefined> {
+  return readPathStatKey(join(currentLink, 'stack-proxy.mjs'));
+}
+
+export interface ReleaseKeysLoaderOptions {
+  now?: () => number;
+  ttlMs?: number;
+}
+
+/** Loads release-keys.json once and reuses it until its stat metadata or TTL changes. */
+export function createReleaseKeysLoader(
+  keysPath: string,
+  options: ReleaseKeysLoaderOptions = {}
+): () => Promise<ReleaseKeySet> {
+  const now = options.now ?? Date.now;
+  const ttlMs = options.ttlMs ?? DEFAULT_KEYS_CACHE_TTL_MS;
+  if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
+    throw new Error('Keys cache TTL must be a positive finite number');
+  }
+  let cached: { statKey: string; expiresAt: number; keys: ReleaseKeySet } | undefined;
+  return async () => {
+    const stat = await lstat(keysPath);
+    if (!stat.isFile()) throw new Error('Release keys file missing');
+    const statKey = fileStatKey(stat);
+    if (cached && cached.statKey === statKey && cached.expiresAt > now()) return cached.keys;
+    const keys = releaseKeySetSchema.parse(JSON.parse(await readFile(keysPath, 'utf8')));
+    cached = { statKey, expiresAt: now() + ttlMs, keys };
+    return keys;
+  };
 }
 
 async function readOptionalFile(path: string): Promise<string | undefined> {
@@ -272,6 +355,18 @@ async function pruneOldReleases(stateDir: string, keepTargets: Array<string | un
  * `kilo-proxy.service` with automatic rollback to previous/baked on readiness failure.
  */
 export async function runProxyUpdate(deps: ProxyUpdaterDeps): Promise<ProxyUpdateResult> {
+  const cache = deps.verificationCache;
+  try {
+    const result = await evaluateProxyUpdate(deps);
+    if (result.status !== 'up_to_date') clearProxyVerificationCache(cache);
+    return result;
+  } catch (error) {
+    clearProxyVerificationCache(cache);
+    throw error;
+  }
+}
+
+async function evaluateProxyUpdate(deps: ProxyUpdaterDeps): Promise<ProxyUpdateResult> {
   const { signal } = deps;
   throwIfAborted(signal);
   const sleep = deps.sleep ?? (signal ? ms => delay(ms, undefined, { signal }) : ms => delay(ms));
@@ -470,6 +565,7 @@ export async function runProxyUpdate(deps: ProxyUpdaterDeps): Promise<ProxyUpdat
   // Reconcile an activation journal left behind after readiness before deciding to roll back.
   const pending = await readPendingActivation(pendingFile);
   if (pending) {
+    clearProxyVerificationCache(deps.verificationCache);
     const currentTargetOnRecovery = await readSymlinkTarget(currentLink);
     if (pending.kind === 'release') {
       const expectedRollbackTarget = pending.rollbackTarget ?? undefined;
@@ -526,6 +622,7 @@ export async function runProxyUpdate(deps: ProxyUpdaterDeps): Promise<ProxyUpdat
   throwIfAborted(signal);
 
   if (!raw || raw === 'baked') {
+    clearProxyVerificationCache(deps.verificationCache);
     const existingTarget = await readSymlinkTarget(currentLink);
     if (!existingTarget) {
       throwIfAborted(signal);
@@ -550,6 +647,30 @@ export async function runProxyUpdate(deps: ProxyUpdaterDeps): Promise<ProxyUpdat
     return await rollbackActivation(pendingForBaked);
   }
 
+  const keysFingerprint = releaseKeysFingerprint(deps.keys);
+  const verificationCache = deps.verificationCache;
+  if (verificationCache?.entry) {
+    const cached = verificationCache.entry;
+    if (
+      cached.rawReleaseParameter === raw &&
+      cached.keysFingerprint === keysFingerprint &&
+      cached.expiresAt > now()
+    ) {
+      const cachedTarget = await readSymlinkTarget(currentLink);
+      const cachedScriptStat = await readStackProxyStatKey(currentLink);
+      const cachedMarkerSha = await readOptionalFile(join(currentLink, 'sha256.txt'));
+      if (
+        cachedTarget === cached.currentTarget &&
+        cachedScriptStat === cached.scriptStat &&
+        cachedMarkerSha === cached.result.sha256
+      ) {
+        throwIfAborted(signal);
+        return cached.result;
+      }
+    }
+    clearProxyVerificationCache(verificationCache);
+  }
+
   let parsedJson: unknown;
   try {
     parsedJson = JSON.parse(raw);
@@ -567,6 +688,7 @@ export async function runProxyUpdate(deps: ProxyUpdaterDeps): Promise<ProxyUpdat
     : undefined;
   if (currentSha === manifest.sha256) {
     let liveReleaseVerified = false;
+    const scriptStat = verificationCache ? await readStackProxyStatKey(currentLink) : undefined;
     try {
       verifyProxyReleaseDigests(await readFile(join(currentLink, 'stack-proxy.mjs')), manifest);
       liveReleaseVerified = true;
@@ -575,7 +697,22 @@ export async function runProxyUpdate(deps: ProxyUpdaterDeps): Promise<ProxyUpdat
     }
     throwIfAborted(signal);
     if (liveReleaseVerified) {
-      return { status: 'up_to_date', version: manifest.version, sha256: manifest.sha256 };
+      const result: UpToDateResult = {
+        status: 'up_to_date',
+        version: manifest.version,
+        sha256: manifest.sha256,
+      };
+      if (verificationCache && currentTarget && scriptStat) {
+        verificationCache.entry = {
+          rawReleaseParameter: raw,
+          keysFingerprint,
+          currentTarget,
+          scriptStat,
+          expiresAt: now() + DEFAULT_VERIFICATION_CACHE_TTL_MS,
+          result,
+        };
+      }
+      return result;
     }
   }
 
@@ -659,6 +796,75 @@ export async function runProxyUpdate(deps: ProxyUpdaterDeps): Promise<ProxyUpdat
   return await rollbackActivation(pendingForRelease);
 }
 
+function waitForUpdateInterval(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise(resolve => {
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve(true);
+    }, ms);
+    const onAbort = () => {
+      cleanup();
+      resolve(false);
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export interface ProxyUpdateLoopOptions {
+  intervalMs?: number;
+  signal?: AbortSignal;
+  keysLoader?: () => Promise<ReleaseKeySet>;
+  onResult?: (result: ProxyUpdateResult) => void;
+  onError?: (error: unknown) => void;
+}
+
+/**
+ * Repeatedly evaluates the release parameter, isolating per-tick failures and stopping on abort.
+ */
+export async function runProxyUpdateLoop(
+  deps: ProxyUpdaterDeps,
+  options: ProxyUpdateLoopOptions | AbortSignal = {}
+): Promise<void> {
+  const resolved: ProxyUpdateLoopOptions =
+    options instanceof AbortSignal ? { signal: options } : options;
+  const intervalMs = resolved.intervalMs ?? DEFAULT_UPDATE_POLL_INTERVAL_MS;
+  if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
+    throw new Error('Update interval must be a positive finite number');
+  }
+  const signal = resolved.signal ?? deps.signal;
+  const verificationCache = createProxyVerificationCache();
+  while (!signal?.aborted) {
+    try {
+      const keys = resolved.keysLoader ? await resolved.keysLoader() : deps.keys;
+      const tickDeps: ProxyUpdaterDeps = {
+        ...deps,
+        keys,
+        verificationCache,
+        ...(signal ? { signal } : {}),
+      };
+      const result = await runProxyUpdate(tickDeps);
+      if (signal?.aborted) break;
+      resolved.onResult?.(result);
+    } catch (error) {
+      if (signal?.aborted) break;
+      if (resolved.onError) {
+        resolved.onError(error);
+      } else {
+        console.error(
+          `proxy-updater: update failed: ${error instanceof Error ? error.message : String(error)}`
+        );
+      }
+    }
+    if (signal?.aborted) break;
+    if (!(await waitForUpdateInterval(intervalMs, signal))) break;
+  }
+}
+
 async function boundedDownload(url: string, signal?: AbortSignal): Promise<Uint8Array> {
   throwIfAborted(signal);
   const timeoutSignal = AbortSignal.timeout(30_000);
@@ -701,12 +907,13 @@ const envSchema = z.object({
 });
 
 async function runCli(modeArg: string | undefined) {
-  if (modeArg && modeArg !== 'live') throw new Error('Usage: proxy-updater [live]');
+  if (modeArg && modeArg !== 'live' && modeArg !== 'watch') {
+    throw new Error('Usage: proxy-updater [live|watch]');
+  }
   const env = envSchema.parse(process.env);
   const keysPath = env.KILO_PROXY_KEYS_FILE ?? DEFAULT_KEYS_FILE;
-  const keysStat = await lstat(keysPath);
-  if (!keysStat.isFile()) throw new Error('Release keys file missing');
-  const keys = releaseKeySetSchema.parse(JSON.parse(await readFile(keysPath, 'utf8')));
+  const loadKeys = createReleaseKeysLoader(keysPath);
+  const keys = await loadKeys();
   const role = createInstanceRole();
   const identity = await role.identity();
   const aws = createProxyControlAws({ role, identity });
@@ -715,7 +922,7 @@ async function runCli(modeArg: string | undefined) {
   process.once('SIGTERM', stop);
   process.once('SIGINT', stop);
   try {
-    const result = await runProxyUpdate({
+    const deps: ProxyUpdaterDeps = {
       stateDir: env.KILO_PROXY_STATE_DIR ?? DEFAULT_STATE_DIR,
       readyFile: env.KILO_READY_FILE ?? DEFAULT_READY_FILE,
       keys,
@@ -723,9 +930,17 @@ async function runCli(modeArg: string | undefined) {
       downloadBytes: (url, signal) => boundedDownload(url, signal),
       checkSyntax: (filePath, signal) => checkProxySyntax(filePath, signal ? { signal } : {}),
       restartProxy: signal => restartProxyService(signal ? { signal } : {}),
-      signal: controller.signal,
-    });
-    console.log(JSON.stringify(result));
+    };
+    if (modeArg === 'watch') {
+      await runProxyUpdateLoop(deps, {
+        signal: controller.signal,
+        keysLoader: loadKeys,
+        onResult: result => console.log(JSON.stringify(result)),
+      });
+    } else {
+      const result = await runProxyUpdate({ ...deps, signal: controller.signal });
+      console.log(JSON.stringify(result));
+    }
   } finally {
     process.off('SIGTERM', stop);
     process.off('SIGINT', stop);

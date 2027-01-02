@@ -9,6 +9,7 @@ import {
   readlink,
   rm,
   symlink,
+  utimes,
   writeFile,
 } from 'node:fs/promises';
 import type * as FsPromises from 'node:fs/promises';
@@ -20,11 +21,17 @@ import {
   canonicalProxyReleasePayload,
   checkProxySyntax,
   CommandTimeoutError,
+  createProxyVerificationCache,
+  createReleaseKeysLoader,
   DEFAULT_COMMAND_TIMEOUT_MS,
+  DEFAULT_KEYS_CACHE_TTL_MS,
   DEFAULT_RESTART_TIMEOUT_MS,
   DEFAULT_SYNTAX_CHECK_TIMEOUT_MS,
+  DEFAULT_UPDATE_POLL_INTERVAL_MS,
+  DEFAULT_VERIFICATION_CACHE_TTL_MS,
   restartProxyService,
   runProxyUpdate,
+  runProxyUpdateLoop,
   verifyProxyReleaseSignature,
   type ProxyReleaseManifest,
   type ProxyUpdaterDeps,
@@ -2934,6 +2941,355 @@ describe('non-canonical base64 signatures', () => {
       ).rejects.toThrow('Invalid signature');
       expect(downloadBytes).not.toHaveBeenCalled();
       expect(restartProxy).not.toHaveBeenCalled();
+    }
+  });
+});
+
+describe('proxy updater watch loop and change-gate verification cache', () => {
+  async function installFixture() {
+    const root = await makeTempDir();
+    const stateDir = join(root, 'state');
+    const readyFile = join(root, 'ready');
+    const bytes = Buffer.from('console.log("watch release");\n'.repeat(64));
+    const manifest = makeSignedManifest(bytes, { version: '2026.12.08-301' });
+    const restartProxy = vi.fn(async () => {
+      await writeFile(readyFile, '{"ok":true}');
+    });
+    const base: ProxyUpdaterDeps = {
+      stateDir,
+      readyFile,
+      keys,
+      readReleaseParameter: async () => JSON.stringify(manifest),
+      downloadBytes: vi.fn(async () => bytes),
+      checkSyntax: vi.fn(async () => {}),
+      restartProxy,
+      sleep: async () => {},
+    };
+    await expect(runProxyUpdate(base)).resolves.toEqual({
+      status: 'updated',
+      version: manifest.version,
+      sha256: manifest.sha256,
+    });
+    return { root, stateDir, readyFile, bytes, manifest, base };
+  }
+
+  function countStackProxyReads() {
+    let reads = 0;
+    fsFault.beforeRead = path => {
+      if (path.endsWith('/current/stack-proxy.mjs')) reads += 1;
+    };
+    return () => reads;
+  }
+
+  it('skips re-verification work for unchanged consecutive manifests', async () => {
+    const f = await installFixture();
+    const cache = createProxyVerificationCache();
+    const deps: ProxyUpdaterDeps = {
+      ...f.base,
+      verificationCache: cache,
+      now: () => 1_000,
+    };
+    const reads = countStackProxyReads();
+
+    for (let i = 0; i < 3; i += 1) {
+      await expect(runProxyUpdate(deps)).resolves.toMatchObject({ status: 'up_to_date' });
+    }
+    expect(reads()).toBe(1);
+    expect(cache.entry).toBeDefined();
+  });
+
+  it('invalidates the cache on parameter, key, TTL, and error changes', async () => {
+    const f = await installFixture();
+    const cache = createProxyVerificationCache();
+    let clock = 1_000;
+    let raw = JSON.stringify(f.manifest);
+    const readReleaseParameter = vi.fn(async () => raw);
+    const deps: ProxyUpdaterDeps = {
+      ...f.base,
+      readReleaseParameter,
+      verificationCache: cache,
+      now: () => clock,
+    };
+    const reads = countStackProxyReads();
+
+    await expect(runProxyUpdate(deps)).resolves.toMatchObject({ status: 'up_to_date' });
+    expect(reads()).toBe(1);
+    await expect(runProxyUpdate(deps)).resolves.toMatchObject({ status: 'up_to_date' });
+    expect(reads()).toBe(1);
+
+    clock += DEFAULT_VERIFICATION_CACHE_TTL_MS;
+    await expect(runProxyUpdate(deps)).resolves.toMatchObject({ status: 'up_to_date' });
+    expect(reads()).toBe(2);
+
+    const changedKeys = { ...keys, extra: keys['prod-2026-01'] };
+    await expect(runProxyUpdate({ ...deps, keys: changedKeys })).resolves.toMatchObject({
+      status: 'up_to_date',
+    });
+    expect(reads()).toBe(3);
+
+    raw = '{invalid';
+    await expect(runProxyUpdate(deps)).rejects.toThrow('Invalid proxy release JSON');
+    raw = JSON.stringify(f.manifest);
+    await expect(runProxyUpdate(deps)).resolves.toMatchObject({ status: 'up_to_date' });
+    expect(reads()).toBe(4);
+    expect(readReleaseParameter).toHaveBeenCalledTimes(6);
+  });
+
+  it('invalidates the cache on non-up_to_date outcomes', async () => {
+    const f = await installFixture();
+    const cache = createProxyVerificationCache();
+    let raw = JSON.stringify(f.manifest);
+    const deps: ProxyUpdaterDeps = {
+      ...f.base,
+      readReleaseParameter: async () => raw,
+      verificationCache: cache,
+      now: () => 1_000,
+    };
+    const reads = countStackProxyReads();
+    await expect(runProxyUpdate(deps)).resolves.toMatchObject({ status: 'up_to_date' });
+    expect(reads()).toBe(1);
+
+    const v2Bytes = Buffer.from('console.log("failed release");\n');
+    const v2 = makeSignedManifest(v2Bytes, { version: '2026.12.08-302' });
+    await writeFile(join(f.stateDir, 'failed-sha256'), `${v2.sha256}\n`);
+    raw = JSON.stringify(v2);
+    await expect(runProxyUpdate(deps)).resolves.toEqual({
+      status: 'skipped_failed',
+      sha256: v2.sha256,
+    });
+    expect(cache.entry).toBeUndefined();
+
+    raw = JSON.stringify(f.manifest);
+    await expect(runProxyUpdate(deps)).resolves.toMatchObject({ status: 'up_to_date' });
+    expect(reads()).toBe(2);
+  });
+
+  it('invalidates the cache on script stat, symlink target, and pending journal changes', async () => {
+    const f = await installFixture();
+    const cache = createProxyVerificationCache();
+    const deps: ProxyUpdaterDeps = {
+      ...f.base,
+      verificationCache: cache,
+      now: () => 1_000,
+    };
+    const reads = countStackProxyReads();
+    await expect(runProxyUpdate(deps)).resolves.toMatchObject({ status: 'up_to_date' });
+    expect(reads()).toBe(1);
+
+    await utimes(
+      join(f.stateDir, 'current', 'stack-proxy.mjs'),
+      new Date(1_700_000_000_000),
+      new Date(1_700_000_000_000)
+    );
+    await expect(runProxyUpdate(deps)).resolves.toMatchObject({ status: 'up_to_date' });
+    expect(reads()).toBe(2);
+
+    const alternateTarget = `releases/${f.manifest.sha256}-alt`;
+    await mkdir(join(f.stateDir, alternateTarget), { recursive: true });
+    await writeFile(join(f.stateDir, alternateTarget, 'stack-proxy.mjs'), f.bytes);
+    await writeFile(join(f.stateDir, alternateTarget, 'sha256.txt'), `${f.manifest.sha256}\n`);
+    await rm(join(f.stateDir, 'current'));
+    await symlink(alternateTarget, join(f.stateDir, 'current'));
+    await expect(runProxyUpdate(deps)).resolves.toMatchObject({ status: 'up_to_date' });
+    expect(reads()).toBe(3);
+
+    await writeFile(join(f.stateDir, 'pending-activation.json'), 'not json');
+    await expect(runProxyUpdate(deps)).rejects.toThrow('Invalid pending proxy activation journal');
+    expect(cache.entry).toBeUndefined();
+    await rm(join(f.stateDir, 'pending-activation.json'));
+    await expect(runProxyUpdate(deps)).resolves.toMatchObject({ status: 'up_to_date' });
+    expect(reads()).toBe(4);
+  });
+
+  it('invalidates the cache when a symlinked script target or sha256 marker changes', async () => {
+    const f = await installFixture();
+    const cache = createProxyVerificationCache();
+    const deps: ProxyUpdaterDeps = {
+      ...f.base,
+      verificationCache: cache,
+      now: () => 1_000,
+    };
+    const reads = countStackProxyReads();
+    const scriptPath = join(f.stateDir, 'current', 'stack-proxy.mjs');
+    const targetPath = join(f.root, 'symlinked-stack-proxy.mjs');
+    await writeFile(targetPath, f.bytes);
+    await rm(scriptPath);
+    await symlink(targetPath, scriptPath);
+    vi.mocked(f.base.downloadBytes).mockClear();
+
+    await expect(runProxyUpdate(deps)).resolves.toMatchObject({ status: 'up_to_date' });
+    expect(reads()).toBe(1);
+    await expect(runProxyUpdate(deps)).resolves.toMatchObject({ status: 'up_to_date' });
+    expect(reads()).toBe(1);
+
+    await writeFile(targetPath, Buffer.from('console.log("changed");\n'));
+    await expect(runProxyUpdate(deps)).resolves.toMatchObject({ status: 'updated' });
+    expect(reads()).toBe(2);
+    expect(f.base.downloadBytes).toHaveBeenCalledTimes(1);
+
+    await expect(runProxyUpdate(deps)).resolves.toMatchObject({ status: 'up_to_date' });
+    expect(reads()).toBe(3);
+    await writeFile(join(f.stateDir, 'current', 'sha256.txt'), `${'0'.repeat(64)}\n`);
+    await expect(runProxyUpdate(deps)).resolves.toMatchObject({ status: 'updated' });
+    expect(reads()).toBe(3);
+    expect(f.base.downloadBytes).toHaveBeenCalledTimes(2);
+
+    await expect(runProxyUpdate(deps)).resolves.toMatchObject({ status: 'up_to_date' });
+    expect(reads()).toBe(4);
+    await rm(join(f.stateDir, 'current', 'sha256.txt'));
+    await expect(runProxyUpdate(deps)).resolves.toMatchObject({ status: 'updated' });
+    expect(reads()).toBe(4);
+    expect(f.base.downloadBytes).toHaveBeenCalledTimes(3);
+  });
+
+  it('reuses a cached release-keys loader until stat metadata or TTL changes', async () => {
+    const root = await makeTempDir();
+    const keysPath = join(root, 'release-keys.json');
+    const original = JSON.stringify(keys);
+    await writeFile(keysPath, original);
+    let clock = 1_000;
+    const loader = createReleaseKeysLoader(keysPath, { now: () => clock });
+    let reads = 0;
+    fsFault.beforeRead = path => {
+      if (path === keysPath) reads += 1;
+    };
+
+    await expect(loader()).resolves.toEqual(keys);
+    await expect(loader()).resolves.toEqual(keys);
+    expect(reads).toBe(1);
+
+    const rotated = { ...keys, rotated: keys['prod-2026-01'] };
+    await writeFile(keysPath, JSON.stringify(rotated, null, 2));
+    await expect(loader()).resolves.toEqual(rotated);
+    await expect(loader()).resolves.toEqual(rotated);
+    expect(reads).toBe(2);
+
+    clock += DEFAULT_KEYS_CACHE_TTL_MS;
+    await expect(loader()).resolves.toEqual(rotated);
+    expect(reads).toBe(3);
+
+    expect(() => createReleaseKeysLoader(keysPath, { ttlMs: 0 })).toThrow('positive finite number');
+  });
+
+  it('runs updates on the default interval, isolates errors, and stops promptly on abort', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const flushIo = async (predicate: () => boolean) => {
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        if (predicate()) return;
+        await new Promise<void>(resolve => setImmediate(resolve));
+      }
+      expect(predicate()).toBe(true);
+    };
+    try {
+      expect(DEFAULT_UPDATE_POLL_INTERVAL_MS).toBe(60_000);
+      const root = await makeTempDir();
+      let calls = 0;
+      const readReleaseParameter = vi.fn(async () => {
+        calls += 1;
+        if (calls === 2) throw new Error('transient SSM failure');
+        return 'baked';
+      });
+      const keysLoader = vi.fn(async () => keys);
+      const onResult = vi.fn();
+      const onError = vi.fn();
+      const controller = new AbortController();
+      const loop = runProxyUpdateLoop(
+        {
+          stateDir: join(root, 'state'),
+          readyFile: join(root, 'ready'),
+          keys,
+          readReleaseParameter,
+          downloadBytes: vi.fn(async () => Buffer.from('unused')),
+          checkSyntax: vi.fn(async () => {}),
+          restartProxy: vi.fn(async () => {}),
+          sleep: async () => {},
+        },
+        { signal: controller.signal, keysLoader, onResult, onError }
+      );
+
+      await vi.advanceTimersByTimeAsync(0);
+      await flushIo(() => onResult.mock.calls.length === 1);
+      expect(readReleaseParameter).toHaveBeenCalledTimes(1);
+      expect(onResult).toHaveBeenCalledWith({ status: 'baked' });
+      await vi.advanceTimersByTimeAsync(59_999);
+      for (let i = 0; i < 10; i += 1) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+      }
+      expect(readReleaseParameter).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await flushIo(() => onError.mock.calls.length === 1);
+      expect(readReleaseParameter).toHaveBeenCalledTimes(2);
+      expect(onError).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await flushIo(() => onResult.mock.calls.length === 2);
+      expect(readReleaseParameter).toHaveBeenCalledTimes(3);
+      expect(onResult).toHaveBeenCalledTimes(2);
+      expect(keysLoader).toHaveBeenCalledTimes(3);
+
+      controller.abort();
+      await loop;
+      expect(readReleaseParameter).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reuses the verification cache across watch-loop ticks', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const flushIo = async (predicate: () => boolean) => {
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        if (predicate()) return;
+        await new Promise<void>(resolve => setImmediate(resolve));
+      }
+      expect(predicate()).toBe(true);
+    };
+    const controller = new AbortController();
+    let loop: Promise<void> | undefined;
+    try {
+      const f = await installFixture();
+      const reads = countStackProxyReads();
+      const onResult = vi.fn();
+      loop = runProxyUpdateLoop(f.base, {
+        signal: controller.signal,
+        intervalMs: 60_000,
+        onResult,
+      });
+
+      await vi.advanceTimersByTimeAsync(0);
+      await flushIo(() => onResult.mock.calls.length === 1);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await flushIo(() => onResult.mock.calls.length === 2);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await flushIo(() => onResult.mock.calls.length === 3);
+      expect(onResult.mock.calls.map(([result]) => result.status)).toEqual([
+        'up_to_date',
+        'up_to_date',
+        'up_to_date',
+      ]);
+      expect(reads()).toBe(1);
+    } finally {
+      controller.abort();
+      await loop;
+      vi.useRealTimers();
+    }
+  });
+
+  it('rejects non-positive update intervals', async () => {
+    const root = await makeTempDir();
+    const signal = new AbortController().signal;
+    const deps: ProxyUpdaterDeps = {
+      stateDir: join(root, 'state'),
+      readyFile: join(root, 'ready'),
+      keys,
+      readReleaseParameter: async () => 'baked',
+      downloadBytes: async () => Buffer.from('unused'),
+      checkSyntax: async () => {},
+      restartProxy: async () => {},
+    };
+    for (const intervalMs of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(runProxyUpdateLoop(deps, { intervalMs, signal })).rejects.toThrow(
+        'positive finite number'
+      );
     }
   });
 });

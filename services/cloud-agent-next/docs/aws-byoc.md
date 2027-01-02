@@ -287,8 +287,8 @@ deletion during updates.
 
 ## Stack and proxy updates
 
-- **Signed proxy code updates.** `kilo-proxy-updater.timer` can apply a JSON manifest from
-  SSM parameter `/kilo/<installation>/proxy-release` (or the stack `ProxyRelease` parameter),
+- **Signed proxy code updates.** `kilo-proxy-updater.service` watches and applies a JSON manifest
+  from SSM parameter `/kilo/<installation>/proxy-release` (or the stack `ProxyRelease` parameter),
   signed with `deploy/aws/ec2-image/sign-proxy-release.mjs`. It accepts a manifest only when its
   Ed25519 key is in `/opt/kilo/proxy/release-keys.json`, then verifies the SHA-256 and
   `node --check`, swaps `/var/lib/kilo-proxy/current`, restarts only `kilo-proxy.service`, and
